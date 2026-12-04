@@ -609,6 +609,7 @@ namespace OpenSim.Framework.Servers.HttpServer
 
             IRequestHandler requestHandler = null;
             byte[] responseData = null;
+            bool privateHistory = request.UriPath.StartsWith("/im-history/", StringComparison.Ordinal);
 
             try
             {
@@ -705,7 +706,7 @@ namespace OpenSim.Framework.Servers.HttpServer
 
                 if (TryGetSimpleStreamHandler(path, out ISimpleStreamHandler hdr))
                 {
-                    if (DebugLevel >= 3)
+                    if (DebugLevel >= 3 && !privateHistory)
                         LogIncomingToStreamHandler(request, hdr);
 
                     hdr.Handle(request, response);
@@ -723,7 +724,7 @@ namespace OpenSim.Framework.Servers.HttpServer
 
                 if (TryGetStreamHandler(handlerKey, out requestHandler))
                 {
-                    if (DebugLevel >= 3)
+                    if (DebugLevel >= 3 && !privateHistory)
                         LogIncomingToStreamHandler(request, requestHandler);
 
                     response.ContentType = requestHandler.ContentType; // Lets do this defaulting before in case handler has varying content type.
@@ -828,7 +829,7 @@ namespace OpenSim.Framework.Servers.HttpServer
 
                 if (buffer is not null)
                 {
-                    if (WebUtil.DebugLevel >= 5)
+                    if (WebUtil.DebugLevel >= 5 && !privateHistory)
                     {
                         string output = System.Text.Encoding.UTF8.GetString(buffer);
                         WebUtil.LogResponseDetail(RequestNumber, output);
@@ -890,7 +891,7 @@ namespace OpenSim.Framework.Servers.HttpServer
                         "[LOGHTTP] Slow handling of {0} {1} {2} {3} {4} from {5} took {6}ms",
                         RequestNumber,
                         request.HttpMethod,
-                        request.RawUrl,
+                        privateHistory ? "/im-history/[redacted]" : request.RawUrl,
                         requestHandler is null ? "" : requestHandler.Name,
                         requestHandler is null ? "" : requestHandler.Description,
                         request.RemoteIPEndPoint,
@@ -905,7 +906,7 @@ namespace OpenSim.Framework.Servers.HttpServer
                         tickdiff);
                 }
 
-                if ((DebugLevel >= 5) && (responseData != null))
+                if (DebugLevel >= 5 && responseData != null && !privateHistory)
                 {
                     string output = Encoding.UTF8.GetString(responseData);
                     if (DebugLevel == 5)

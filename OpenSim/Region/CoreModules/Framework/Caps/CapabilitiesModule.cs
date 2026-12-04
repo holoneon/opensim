@@ -36,6 +36,7 @@ using OpenMetaverse;
 using OpenSim.Framework;
 using OpenSim.Framework.Servers;
 using OpenSim.Framework.Servers.HttpServer;
+using OpenSim.Region.CoreModules.Avatar.InstantMessage;
 using OpenSim.Region.Framework.Interfaces;
 using OpenSim.Region.Framework.Scenes;
 using Caps=OpenSim.Framework.Capabilities.Caps;
@@ -50,6 +51,7 @@ namespace OpenSim.Region.CoreModules.Framework
         private static readonly string m_showCapsCommandFormat = "   {0,-38} {1,-60}\n";
 
         protected Scene m_scene;
+        private ImHistoryClient m_imHistory;
 
         /// <summary>
         /// Each agent has its own capabilities handler.
@@ -60,6 +62,7 @@ namespace OpenSim.Region.CoreModules.Framework
 
         public void Initialise(IConfigSource source)
         {
+            m_imHistory = ImHistoryClient.Load(source);
         }
 
         public void AddRegion(Scene scene)
@@ -152,6 +155,7 @@ namespace OpenSim.Region.CoreModules.Framework
 
                 m_capsObjects[circuitCode] = caps;
             }
+            m_imHistory?.RegisterCaps(m_scene.AuthenticateHandler.GetAgentCircuitData(circuitCode), caps);
             m_scene.EventManager.TriggerOnRegisterCaps(agentId, caps);
         }
 

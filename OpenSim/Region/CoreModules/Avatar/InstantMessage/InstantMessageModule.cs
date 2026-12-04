@@ -48,6 +48,7 @@ namespace OpenSim.Region.CoreModules.Avatar.InstantMessage
         /// Is this module enabled?
         /// </value>
         protected bool m_enabled = false;
+        private ImHistoryClient m_imHistory;
 
         protected readonly List<Scene> m_scenes = new List<Scene>();
 
@@ -65,6 +66,7 @@ namespace OpenSim.Region.CoreModules.Avatar.InstantMessage
                     return;
             }
 
+            m_imHistory = ImHistoryClient.Load(config);
             m_enabled = true;
         }
 
@@ -166,9 +168,22 @@ namespace OpenSim.Region.CoreModules.Avatar.InstantMessage
             if(im.timestamp == 0)
                 im.timestamp = (uint)Util.UnixTimeSinceEpoch();
 
+            UUID recipient = new(im.toAgentID);
+            UUID sender = new(im.fromAgentID);
+            bool archive = m_imHistory != null && client != null
+                && im.dialog == (byte)InstantMessageDialog.MessageFromAgent
+                && !im.fromGroup && sender == client.AgentId && !recipient.IsZero()
+                && sender != recipient && !string.IsNullOrEmpty(im.message)
+                && client.Scene is Scene scene
+                && scene.GetScenePresence(sender) is ScenePresence presence && !presence.IsChildAgent
+                && (scene.UserManagementModule?.IsLocalGridUser(recipient) ?? true);
+            string historyText = archive ? im.message : null;
+
             m_TransferModule.SendInstantMessage(im,
                 delegate(bool success)
                 {
+                    if (success && archive)
+                        _ = m_imHistory.Archive(sender, client.SessionId, client.SecureSessionId, recipient, historyText);
                     if(success || client == null)
                         return;
 

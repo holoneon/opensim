@@ -703,11 +703,14 @@ namespace OpenSim.Services.LLLoginService
                 // Instantiate/get the simulation interface and launch an agent at the destination
                 //
                 string reason = string.Empty;
+                ImHistoryConnector.Login(account.PrincipalID, session, secureSession,
+                    m_PresenceService, m_UserAccountService, account.ScopeID);
                 AgentCircuitData aCircuit = LaunchAgentAtGrid(gatekeeper, destination, account, avatar, session, secureSession, position, where,
                     clientVersion, channel, mac, id0, clientIP, flags, out where, out reason, out GridRegion dest);
                 destination = dest;
                 if (aCircuit == null)
                 {
+                    ImHistoryConnector.Cancel(account.PrincipalID, session);
                     m_PresenceService.LogoutAgent(session);
                     m_log.InfoFormat("[LLOGIN SERVICE]: Login failed for {0} {1}, reason: {2}", firstName, lastName, reason);
                     return new LLFailedLoginResponse("key", reason, "false");
