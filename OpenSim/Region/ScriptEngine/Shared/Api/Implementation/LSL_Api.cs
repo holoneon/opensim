@@ -5481,10 +5481,17 @@ namespace OpenSim.Region.ScriptEngine.Shared.Api
             }
         }
 
+/*
         public void llModifyLand(int action, int brush)
         {
             ITerrainModule tm = m_ScriptEngine.World.RequestModuleInterface<ITerrainModule>();
             tm?.ModifyTerrain(m_host.OwnerID, m_host.AbsolutePosition, (byte) brush, (byte) action);
+        }
+*/
+
+        public void llModifyLand(int action, int brush)
+        {
+            // Scripted terrain editing is disabled.
         }
 
         public void llCollisionSound(LSL_String impact_sound, LSL_Float impact_volume)
