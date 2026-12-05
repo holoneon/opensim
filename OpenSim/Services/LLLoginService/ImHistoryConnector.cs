@@ -49,7 +49,10 @@ namespace OpenSim.Services.LLLoginService
         {
             IConfig settings = config.Configs["IMHistory"];
             if (settings?.GetBoolean("Enabled", false) != true)
+            {
+                Log.Info("[IM HISTORY]: Disabled. Set [IMHistory] Enabled = true to enable.");
                 return;
+            }
 
             int days = settings.GetInt("RetentionDays", 30);
             int hours = settings.GetInt("TokenHours", 8);
@@ -66,6 +69,7 @@ namespace OpenSim.Services.LLLoginService
             TokenHours = hours;
             maintenance = new Timer(Maintain);
             maintenance.Change(TimeSpan.Zero, Timeout.InfiniteTimeSpan);
+            Log.Info($"[IM HISTORY]: Enabled. Archive and history handlers registered on port {server.Port}.");
         }
 
         private static byte[] LoadSecret(string variable)
