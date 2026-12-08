@@ -61,7 +61,7 @@ namespace OpenSim.Services.LLLoginService
 
             regionSecret = LoadSecret(settings.GetString("RegionSecretEnvironment", "OPENSIM_IM_HISTORY_REGION_SECRET"));
             store = new ImHistoryStore(settings.GetString("ConnectionString", ""), days,
-                LoadSecret(settings.GetString("KeyEnvironment", "OPENSIM_IM_HISTORY_AES_KEY")));
+                LoadArchiveKey(settings));
             server.AddStreamHandler(new Handler(this, "POST", "/im-history/internal/caps", IssueCaps));
             server.AddStreamHandler(new Handler(this, "POST", "/im-history/internal/archive", Archive));
             server.AddStreamHandler(new Handler(this, "GET", "/im-history/list/", List));
@@ -74,7 +74,38 @@ namespace OpenSim.Services.LLLoginService
 
         private static byte[] LoadSecret(string variable)
         {
-            string value = Environment.GetEnvironmentVariable(variable);
+            return DecodeSecret(Environment.GetEnvironmentVariable(variable), $"environment variable {variable}");
+        }
+
+        private static byte[] LoadArchiveKey(IConfig settings)
+        {
+            string credential = settings.GetString("KeyCredential", "").Trim();
+            if (credential.Length == 0)
+                return LoadSecret(settings.GetString("KeyEnvironment", "OPENSIM_IM_HISTORY_AES_KEY"));
+
+            if (credential is "." or ".." || !Array.TrueForAll(credential.ToCharArray(),
+                c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'))
+                throw new InvalidOperationException("IM history KeyCredential must be a systemd credential name.");
+
+            string directory = Environment.GetEnvironmentVariable("CREDENTIALS_DIRECTORY");
+            if (string.IsNullOrEmpty(directory) || !Path.IsPathFullyQualified(directory))
+                throw new InvalidOperationException("IM history KeyCredential is set, but CREDENTIALS_DIRECTORY is unavailable.");
+
+            string value;
+            try
+            {
+                value = File.ReadAllText(Path.Combine(directory, credential));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new InvalidOperationException($"IM history cannot read systemd credential {credential}.");
+            }
+
+            return DecodeSecret(value, $"systemd credential {credential}");
+        }
+
+        private static byte[] DecodeSecret(string value, string source)
+        {
             if (!string.IsNullOrEmpty(value))
             {
                 try
@@ -85,7 +116,7 @@ namespace OpenSim.Services.LLLoginService
                 }
                 catch (FormatException) { }
             }
-            throw new InvalidOperationException($"IM history requires a base64-encoded 32-byte secret in {variable}.");
+            throw new InvalidOperationException($"IM history requires a base64-encoded 32-byte secret in {source}.");
         }
 
         internal static void Login(UUID avatar, UUID session, UUID secureSession,

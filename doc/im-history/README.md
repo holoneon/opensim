@@ -19,6 +19,67 @@ ConnectionString = "Server=127.0.0.1;Database=opensim;User ID=imhistory;Password
 
 Set `OPENSIM_IM_HISTORY_AES_KEY` and `OPENSIM_IM_HISTORY_REGION_SECRET` in the ROBUST process environment. Generate two independent secrets, each with `openssl rand -base64 32`. Put only the region secret in the region process environments. To use different variable names, set `KeyEnvironment` on ROBUST and `RegionSecretEnvironment` on ROBUST and the regions. The AES key must be retained for as long as any rows or backups encrypted under it need to be recoverable.
 
+### Store the AES key as an encrypted systemd credential
+
+For an existing archive, migrate the same Base64 key while the old ROBUST service is still running.
+Run this as root on the ROBUST host. Adjust the service name and, if you customized
+`KeyEnvironment`, the variable name in the script. The command pipes the existing
+key directly to `systemd-creds` and leaves only an encrypted file on disk.
+
+```bash
+set -euo pipefail
+umask 077
+cred=/etc/credstore.encrypted/opensim-im-history-aes-key
+install -d -m 0700 /etc/credstore.encrypted
+pid=$(systemctl show robust.service -p MainPID --value)
+tmp=$(mktemp "${cred}.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+python3 - "$pid" <<'PYTHON' | systemd-creds encrypt --name=opensim-im-history-aes-key - - >"$tmp"
+import base64
+import sys
+from pathlib import Path
+
+name = b"OPENSIM_IM_HISTORY_AES_KEY="
+pid = int(sys.argv[1])
+try:
+    if pid < 1:
+        raise ValueError
+    entries = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    value = next(entry[len(name):] for entry in entries if entry.startswith(name))
+    if len(base64.b64decode(b"".join(value.split()), validate=True)) != 32:
+        raise ValueError
+except (OSError, StopIteration, ValueError):
+    sys.exit("Could not read a valid IM history AES key from the running ROBUST service.")
+sys.stdout.buffer.write(value)
+PYTHON
+ln -- "$tmp" "$cred"
+```
+
+The final link fails if the destination already exists. Keep a separately protected
+recovery copy of the existing key. A credential encrypted on one host may require
+that host's systemd key, TPM, or both to decrypt.
+
+Deploy the updated ROBUST build. In ROBUST's existing `[IMHistory]` section, set:
+
+```ini
+KeyCredential = opensim-im-history-aes-key
+```
+
+Add a drop-in for the ROBUST service:
+
+```ini
+[Service]
+LoadCredentialEncrypted=opensim-im-history-aes-key:/etc/credstore.encrypted/opensim-im-history-aes-key
+UnsetEnvironment=OPENSIM_IM_HISTORY_AES_KEY
+```
+
+Remove the AES key assignment from the old unit, drop-in or environment file. Leave
+the separate region secret configured. Then run `systemctl daemon-reload` and
+`systemctl restart robust.service`. Log in again and check that an existing IM can
+be retrieved and a new IM can be archived. With `KeyCredential` set, a missing or
+invalid credential stops the IM history connector from registering its endpoints.
+Leaving `KeyCredential` unset retains support for the original environment setting.
+
 ## Regions
 
 Add the following to the INI loaded by each participating region process. Use a private HTTPS endpoint or the existing protected WireGuard link for the internal URL.
