@@ -60,8 +60,15 @@ namespace OpenSim.Services.LLLoginService
                 throw new InvalidOperationException("Invalid IM history retention or token lifetime.");
 
             regionSecret = LoadSecret(settings.GetString("RegionSecretEnvironment", "OPENSIM_IM_HISTORY_REGION_SECRET"));
+            string provider = settings.GetString("KeyProvider", "Local").Trim();
+            bool useOpenBao = provider.Equals("OpenBao", StringComparison.OrdinalIgnoreCase);
+            if (!useOpenBao && !provider.Equals("Local", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("IM history KeyProvider must be Local or OpenBao.");
+
+            ImHistoryOpenBao openBao = useOpenBao || !string.IsNullOrWhiteSpace(settings.GetString("OpenBaoAddress", ""))
+                ? new ImHistoryOpenBao(settings) : null;
             store = new ImHistoryStore(settings.GetString("ConnectionString", ""), days,
-                LoadArchiveKey(settings));
+                LoadArchiveKey(settings, required: !useOpenBao), openBao, useOpenBao);
             server.AddStreamHandler(new Handler(this, "POST", "/im-history/internal/caps", IssueCaps));
             server.AddStreamHandler(new Handler(this, "POST", "/im-history/internal/archive", Archive));
             server.AddStreamHandler(new Handler(this, "GET", "/im-history/list/", List));
@@ -77,11 +84,16 @@ namespace OpenSim.Services.LLLoginService
             return DecodeSecret(Environment.GetEnvironmentVariable(variable), $"environment variable {variable}");
         }
 
-        private static byte[] LoadArchiveKey(IConfig settings)
+        private static byte[] LoadArchiveKey(IConfig settings, bool required)
         {
             string credential = settings.GetString("KeyCredential", "").Trim();
             if (credential.Length == 0)
-                return LoadSecret(settings.GetString("KeyEnvironment", "OPENSIM_IM_HISTORY_AES_KEY"));
+            {
+                string variable = settings.GetString("KeyEnvironment", "OPENSIM_IM_HISTORY_AES_KEY");
+                string valueFromEnvironment = Environment.GetEnvironmentVariable(variable);
+                return required || !string.IsNullOrEmpty(valueFromEnvironment)
+                    ? DecodeSecret(valueFromEnvironment, $"environment variable {variable}") : null;
+            }
 
             if (credential is "." or ".." || !Array.TrueForAll(credential.ToCharArray(),
                 c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'))

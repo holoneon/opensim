@@ -80,6 +80,61 @@ be retrieved and a new IM can be archived. With `KeyCredential` set, a missing o
 invalid credential stops the IM history connector from registering its endpoints.
 Leaving `KeyCredential` unset retains support for the original environment setting.
 
+### OpenBao Transit provider
+
+Apply [openbao-migration.sql](openbao-migration.sql) to the existing IM history
+database. The ROBUST database account also needs SELECT and INSERT on
+`im_history_keys`. Back up this table along with `im_history`. It contains
+wrapped keys. Keep the corresponding OpenBao Raft snapshots and unseal shares
+available for recovery.
+
+In ROBUST's existing `[IMHistory]` section, add:
+
+```ini
+KeyProvider = OpenBao
+OpenBaoAddress = "http://10.99.0.71:8200/"
+OpenBaoAllowHttp = true
+OpenBaoTransitMount = transit
+OpenBaoTransitKey = holoneon-im-history
+OpenBaoCacheSeconds = 300
+```
+
+The HTTP setting is for the WireGuard-only proof of concept. With TLS, set
+`OpenBaoAddress` to the certified HTTPS address, trust its issuing CA on ROBUST,
+and omit `OpenBaoAllowHttp`. OpenBao requests carry a token and can return a
+plaintext data key. With HTTP, WireGuard peers that forward the traffic can see
+both.
+
+Supply an OpenBao token scoped to `transit/datakey/plaintext/holoneon-im-history`
+and `transit/decrypt/holoneon-im-history`, each with the `update` capability.
+Do not use the root token. By default ROBUST reads the token from
+`opensim-im-history-openbao-token` under `CREDENTIALS_DIRECTORY`. For a systemd
+encrypted credential, add a line to the ROBUST service drop-in:
+
+```ini
+[Service]
+LoadCredentialEncrypted=opensim-im-history-openbao-token:/etc/credstore.encrypted/opensim-im-history-openbao-token
+```
+
+Alternatively, set `OpenBaoTokenFile` to the absolute path of a protected file
+readable by ROBUST. Replace it atomically when rotating the token. ROBUST reads
+the file on each OpenBao request. This version expects an operator or credential
+agent to supply and refresh the scoped token. For an encrypted systemd credential,
+refresh the encrypted file and restart ROBUST so systemd loads the new value.
+
+Keep the existing `KeyCredential` or `KeyEnvironment` value as long as you need
+to read legacy rows. They have a NULL `key_day`. New messages use the key for the
+UTC date of archival. The plaintext daily key is held in ROBUST memory for up to
+the cache TTL for reuse. An unavailable OpenBao key causes the archive request
+to fail and the live IM can still be delivered. A history page requiring an
+unavailable key returns HTTP 503.
+
+To revert new writes, set `KeyProvider = Local` and keep the OpenBao settings,
+token and migration in place so existing OpenBao rows remain readable. Move a
+Transit key only with its original wrapping material and mount/key name. Keep
+wrapped daily keys while backups that reference them can be restored. The normal
+message retention job does not remove wrapped key records.
+
 ## Regions
 
 Add the following to the INI loaded by each participating region process. Use a private HTTPS endpoint or the existing protected WireGuard link for the internal URL.
