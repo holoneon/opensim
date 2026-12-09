@@ -135,6 +135,50 @@ Transit key only with its original wrapping material and mount/key name. Keep
 wrapped daily keys while backups that reference them can be restored. The normal
 message retention job does not remove wrapped key records.
 
+### AWS KMS provider
+
+Apply [aws-kms-migration.sql](aws-kms-migration.sql) to the IM history database.
+Give ROBUST SELECT and INSERT on `im_history_aws_keys`. Keep the OpenBao migration
+and settings if you have OpenBao rows to read. Back up the AWS wrapped-key table
+alongside the IM table and keep the AWS wrapping key available for restores.
+
+```ini
+[IMHistory]
+KeyProvider = AwsKms
+AwsKmsKeyArn = "arn:aws:kms:us-west-2:ACCOUNT_ID:key/KEY_ID"
+AwsKmsProfile = holoneon-im-history
+AwsKmsProfilesFile = "/etc/opensim/aws-im-history-credentials"
+AwsKmsCacheSeconds = 300
+```
+
+Use a symmetric KMS key ARN. ROBUST derives the AWS region from the ARN. Give the
+workload role `kms:GenerateDataKey` and `kms:Decrypt` on that ARN. The KMS key
+policy must authorize that role directly or allow delegation through IAM.
+Requests use the non-secret encryption context `purpose=opensim-im-history`
+and `utc-day=YYYY-MM-DD`.
+
+For IAM Roles Anywhere, install the AWS signing helper on the ROBUST host and
+configure a named profile in the specified AWS shared credentials file. Example
+using the shared credentials file section syntax:
+
+```ini
+[holoneon-im-history]
+credential_process = /usr/local/bin/aws_signing_helper credential-process --certificate /etc/opensim/aws-client.crt --private-key /etc/opensim/aws-client.key --trust-anchor-arn TRUST_ANCHOR_ARN --profile-arn ROLES_ANYWHERE_PROFILE_ARN --role-arn ROLE_ARN
+```
+
+Allow the ROBUST service account to read the profile and certificate material.
+The helper returns temporary credentials to the AWS SDK. Keep the client
+private key out of ordinary backups. The AWS profile file, if supplied, must be
+readable by the service. Leaving it unset uses the SDK's default profile lookup.
+
+The first AWS archive write of a UTC day stores one wrapped data key. If there
+are already OpenBao records that day, their separate key stays readable.
+Keep the original local AES key for local rows and keep each external provider
+configured until its rows and any backups you need have aged out. Keep the same
+KMS key ARN for existing AWS rows. KMS rotation under the same ARN preserves
+access. If an uncached AWS key is unavailable, archive and history requests
+using it fail without a fallback. Live IM delivery can continue.
+
 ## Regions
 
 Add the following to the INI loaded by each participating region process. Use a private HTTPS endpoint or the existing protected WireGuard link for the internal URL.

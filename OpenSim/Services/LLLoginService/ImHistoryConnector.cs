@@ -62,13 +62,17 @@ namespace OpenSim.Services.LLLoginService
             regionSecret = LoadSecret(settings.GetString("RegionSecretEnvironment", "OPENSIM_IM_HISTORY_REGION_SECRET"));
             string provider = settings.GetString("KeyProvider", "Local").Trim();
             bool useOpenBao = provider.Equals("OpenBao", StringComparison.OrdinalIgnoreCase);
-            if (!useOpenBao && !provider.Equals("Local", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("IM history KeyProvider must be Local or OpenBao.");
+            bool useAwsKms = provider.Equals("AwsKms", StringComparison.OrdinalIgnoreCase);
+            if (!useOpenBao && !useAwsKms && !provider.Equals("Local", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("IM history KeyProvider must be Local, OpenBao or AwsKms.");
 
             ImHistoryOpenBao openBao = useOpenBao || !string.IsNullOrWhiteSpace(settings.GetString("OpenBaoAddress", ""))
                 ? new ImHistoryOpenBao(settings) : null;
+            ImHistoryAwsKms awsKms = useAwsKms || !string.IsNullOrWhiteSpace(settings.GetString("AwsKmsKeyArn", ""))
+                ? new ImHistoryAwsKms(settings) : null;
+            ImHistoryDailyKeys writeProvider = useAwsKms ? (ImHistoryDailyKeys)awsKms : useOpenBao ? openBao : null;
             store = new ImHistoryStore(settings.GetString("ConnectionString", ""), days,
-                LoadArchiveKey(settings, required: !useOpenBao), openBao, useOpenBao);
+                LoadArchiveKey(settings, required: writeProvider == null), openBao, awsKms, writeProvider);
             server.AddStreamHandler(new Handler(this, "POST", "/im-history/internal/caps", IssueCaps));
             server.AddStreamHandler(new Handler(this, "POST", "/im-history/internal/archive", Archive));
             server.AddStreamHandler(new Handler(this, "GET", "/im-history/list/", List));

@@ -1,19 +1,15 @@
 using System;
-using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using MySql.Data.MySqlClient;
 using Nini.Config;
 
 namespace OpenSim.Services.LLLoginService
 {
-    internal sealed class ImHistoryOpenBao
+    internal sealed class ImHistoryOpenBao : ImHistoryDailyKeys
     {
-        private sealed record CachedKey(string Wrapped, byte[] Key, long Expires);
         private static readonly HttpClient Http = new(new HttpClientHandler
         {
             AllowAutoRedirect = false,
@@ -28,11 +24,7 @@ namespace OpenSim.Services.LLLoginService
         private readonly Uri address;
         private readonly string keyPath;
         private readonly string tokenPath;
-        private readonly long cacheMilliseconds;
-        private readonly object cacheLock = new();
-        private readonly Dictionary<DateTime, CachedKey> cache = new();
-
-        public ImHistoryOpenBao(IConfig settings)
+        public ImHistoryOpenBao(IConfig settings) : base(settings.GetInt("OpenBaoCacheSeconds", 300))
         {
             string endpoint = settings.GetString("OpenBaoAddress", "").Trim();
             if (!Uri.TryCreate(endpoint, UriKind.Absolute, out Uri server) || server.Host.Length == 0
@@ -60,10 +52,6 @@ namespace OpenSim.Services.LLLoginService
             if (!Path.IsPathFullyQualified(tokenPath))
                 throw new InvalidOperationException("IM history OpenBao token file must have an absolute path.");
 
-            int seconds = settings.GetInt("OpenBaoCacheSeconds", 300);
-            if (seconds < 1 || seconds > 3600)
-                throw new InvalidOperationException("IM history OpenBaoCacheSeconds must be between 1 and 3600.");
-            cacheMilliseconds = seconds * 1000L;
         }
 
         private static bool ValidSegment(string name) => name.Length is > 0 and <= 100
@@ -103,110 +91,21 @@ namespace OpenSim.Services.LLLoginService
             throw new CryptographicException("OpenBao returned an invalid archive key length.");
         }
 
-        private AesGcm Remember(DateTime day, string wrapped, byte[] key)
+        protected override string KeyTable => "im_history_keys";
+        protected override string ReferenceColumn => "transit_key";
+        protected override string KeyReference => keyPath;
+
+        protected override (string Wrapped, byte[] Key) GenerateKey(DateTime day)
         {
-            if (cache.Remove(day, out CachedKey previous))
-                CryptographicOperations.ZeroMemory(previous.Key);
-            cache.Add(day, new CachedKey(wrapped, key, Environment.TickCount64 + cacheMilliseconds));
-            return new AesGcm(key, 16);
+            using JsonDocument response = Request("datakey/plaintext", """{"bits":256}""");
+            JsonElement data = response.RootElement.GetProperty("data");
+            return (data.GetProperty("ciphertext").GetString(), DecodeKey(data));
         }
 
-        private AesGcm Unwrap(DateTime day, string source, string wrapped)
+        protected override byte[] UnwrapKey(DateTime day, string wrapped)
         {
-            if (source != keyPath || string.IsNullOrEmpty(wrapped))
-                throw new CryptographicException("IM history OpenBao key reference is unavailable.");
-            if (cache.TryGetValue(day, out CachedKey entry) && entry.Wrapped == wrapped)
-                return new AesGcm(entry.Key, 16);
-
             using JsonDocument response = Request("decrypt", JsonSerializer.Serialize(new { ciphertext = wrapped }));
-            return Remember(day, wrapped, DecodeKey(response.RootElement.GetProperty("data")));
-        }
-
-        public AesGcm ForRead(DateTime day, string source, string wrapped)
-        {
-            lock (cacheLock)
-            {
-                ExpireKeys();
-                return Unwrap(day, source, wrapped);
-            }
-        }
-
-        public AesGcm ForWrite(MySqlConnection db, DateTime day)
-        {
-            lock (cacheLock)
-            {
-                ExpireKeys();
-                if (cache.TryGetValue(day, out CachedKey entry))
-                    return new AesGcm(entry.Key, 16);
-
-                (string source, string wrapped) = ReadRecord(db, day);
-                if (wrapped != null)
-                    return Unwrap(day, source, wrapped);
-
-                using JsonDocument response = Request("datakey/plaintext", """{"bits":256}""");
-                JsonElement data = response.RootElement.GetProperty("data");
-                wrapped = data.GetProperty("ciphertext").GetString();
-                if (string.IsNullOrEmpty(wrapped))
-                    throw new CryptographicException("OpenBao returned an empty wrapped archive key.");
-
-                byte[] key = DecodeKey(data);
-                try
-                {
-                    using MySqlCommand insert = db.CreateCommand();
-                    insert.CommandText = """
-                        INSERT INTO im_history_keys (key_day, transit_key, wrapped_key)
-                        VALUES (@day, @source, @wrapped)
-                        """;
-                    insert.Parameters.AddWithValue("@day", DayString(day));
-                    insert.Parameters.AddWithValue("@source", keyPath);
-                    insert.Parameters.AddWithValue("@wrapped", wrapped);
-                    insert.ExecuteNonQuery();
-                    AesGcm aes = Remember(day, wrapped, key);
-                    key = null;
-                    return aes;
-                }
-                catch (MySqlException ex) when (ex.Number == 1062)
-                {
-                    // A concurrent writer committed the sole key for this UTC day.
-                    (source, wrapped) = ReadRecord(db, day);
-                    return Unwrap(day, source, wrapped);
-                }
-                finally
-                {
-                    if (key != null)
-                        CryptographicOperations.ZeroMemory(key);
-                }
-            }
-        }
-
-        private static (string, string) ReadRecord(MySqlConnection db, DateTime day)
-        {
-            using MySqlCommand query = db.CreateCommand();
-            query.CommandText = "SELECT transit_key, wrapped_key FROM im_history_keys WHERE key_day = @day";
-            query.Parameters.AddWithValue("@day", DayString(day));
-            using MySqlDataReader row = query.ExecuteReader();
-            return row.Read() ? (row.GetString(0), row.GetString(1)) : (null, null);
-        }
-
-        internal static string DayString(DateTime day) => day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-
-        private void ExpireKeys()
-        {
-            long now = Environment.TickCount64;
-            foreach ((DateTime day, CachedKey entry) in cache)
-            {
-                if (entry.Expires <= now)
-                {
-                    CryptographicOperations.ZeroMemory(entry.Key);
-                    cache.Remove(day);
-                }
-            }
-        }
-
-        public void Maintain()
-        {
-            lock (cacheLock)
-                ExpireKeys();
+            return DecodeKey(response.RootElement.GetProperty("data"));
         }
     }
 }
