@@ -16,13 +16,22 @@ namespace OpenSim.Services.LLLoginService
         private readonly int retentionDays;
         private readonly byte[] key;
 
-        public ImHistoryStore(string connectionString, int retentionDays, byte[] key)
+        private readonly ImHistoryDailyKeys openBao;
+        private readonly ImHistoryDailyKeys awsKms;
+        private readonly ImHistoryDailyKeys writeProvider;
+
+        public ImHistoryStore(string connectionString, int retentionDays, byte[] key,
+            ImHistoryDailyKeys openBao = null, ImHistoryDailyKeys awsKms = null,
+            ImHistoryDailyKeys writeProvider = null)
         {
             if (string.IsNullOrWhiteSpace(connectionString))
                 throw new InvalidOperationException("IM history requires a MariaDB connection string.");
             this.connectionString = new MySqlConnectionStringBuilder(connectionString) { OldGuids = false }.ConnectionString;
             this.retentionDays = retentionDays;
             this.key = key;
+            this.openBao = openBao;
+            this.awsKms = awsKms;
+            this.writeProvider = writeProvider;
         }
 
         private MySqlConnection Connect()
@@ -73,8 +82,16 @@ namespace OpenSim.Services.LLLoginService
             return true;
         }
 
-        private static byte[] AssociatedData(string first, string second, string id, string sender)
-            => Encoding.ASCII.GetBytes(first + "_" + second + "/" + id + "/" + sender);
+        private static byte[] AssociatedData(string first, string second, string id, string sender,
+            DateTime? day, bool isAws)
+        {
+            string identity = first + "_" + second + "/" + id + "/" + sender;
+            return Encoding.ASCII.GetBytes(day.HasValue
+                ? identity + (isAws ? "/aws-kms/" : "/") + ImHistoryDailyKeys.DayString(day.Value) : identity);
+        }
+
+        private AesGcm LocalCipher() => new(key ?? throw new CryptographicException(
+            "The original IM history AES key is required for this row."), 16);
 
         public void Archive(string sender, string recipient, string name, string message)
         {
@@ -87,12 +104,26 @@ namespace OpenSim.Services.LLLoginService
             byte[] nonce = RandomNumberGenerator.GetBytes(12);
             byte[] tag = new byte[16];
             byte[] ciphertext = new byte[plaintext.Length];
-            using (AesGcm aes = new(key, tag.Length))
-                aes.Encrypt(nonce, plaintext, ciphertext, tag, AssociatedData(first, second, id, sender));
-
             using MySqlConnection db = Connect();
+            DateTime? day = writeProvider != null ? created.Date : null;
+            bool isAws = day.HasValue && ReferenceEquals(writeProvider, awsKms);
+            try
+            {
+                using AesGcm aes = day.HasValue ? writeProvider.ForWrite(db, day.Value) : LocalCipher();
+                aes.Encrypt(nonce, plaintext, ciphertext, tag, AssociatedData(first, second, id, sender, day, isAws));
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plaintext);
+            }
+
             using MySqlCommand insert = db.CreateCommand();
-            insert.CommandText = """
+            string dayColumn = isAws ? "aws_key_day" : "key_day";
+            insert.CommandText = day.HasValue ? $"""
+                INSERT INTO im_history
+                  (first_avatar, second_avatar, order_key, msg_id, sender, created_at, nonce, tag, ciphertext, {dayColumn})
+                VALUES (@first, @second, @order, @id, @sender, @created, @nonce, @tag, @ciphertext, @day)
+                """ : """
                 INSERT INTO im_history
                   (first_avatar, second_avatar, order_key, msg_id, sender, created_at, nonce, tag, ciphertext)
                 VALUES (@first, @second, @order, @id, @sender, @created, @nonce, @tag, @ciphertext)
@@ -106,6 +137,8 @@ namespace OpenSim.Services.LLLoginService
             insert.Parameters.AddWithValue("@nonce", nonce);
             insert.Parameters.AddWithValue("@tag", tag);
             insert.Parameters.AddWithValue("@ciphertext", ciphertext);
+            if (day.HasValue)
+                insert.Parameters.AddWithValue("@day", ImHistoryDailyKeys.DayString(day.Value));
             insert.ExecuteNonQuery();
         }
 
@@ -156,10 +189,21 @@ namespace OpenSim.Services.LLLoginService
         {
             using MySqlConnection db = Connect();
             using MySqlCommand query = db.CreateCommand();
-            query.CommandText = """
-                SELECT msg_id, sender, created_at, nonce, tag, ciphertext
-                FROM im_history
-                WHERE first_avatar = @first AND second_avatar = @second AND created_at >= @cutoff
+            string openBaoFields = openBao != null
+                ? "im.key_day, bao_keys.transit_key, bao_keys.wrapped_key" : "NULL, NULL, NULL";
+            string awsFields = awsKms != null
+                ? "im.aws_key_day, aws_keys.kms_key_arn, aws_keys.wrapped_key" : "NULL, NULL, NULL";
+            string openBaoJoin = openBao != null
+                ? "LEFT JOIN im_history_keys bao_keys ON bao_keys.key_day = im.key_day" : "";
+            string awsJoin = awsKms != null
+                ? "LEFT JOIN im_history_aws_keys aws_keys ON aws_keys.key_day = im.aws_key_day" : "";
+            query.CommandText = $"""
+                SELECT im.msg_id, im.sender, im.created_at, im.nonce, im.tag, im.ciphertext,
+                    {openBaoFields}, {awsFields}
+                FROM im_history im
+                {openBaoJoin}
+                {awsJoin}
+                WHERE im.first_avatar = @first AND im.second_avatar = @second AND im.created_at >= @cutoff
                 """;
             if (cursor != null)
             {
@@ -172,7 +216,6 @@ namespace OpenSim.Services.LLLoginService
             query.Parameters.AddWithValue("@cutoff", DateTime.UtcNow.AddDays(-retentionDays));
 
             using MySqlDataReader rows = query.ExecuteReader();
-            using AesGcm aes = new(key, 16);
             OSDArray result = new();
             while (rows.Read())
             {
@@ -180,9 +223,24 @@ namespace OpenSim.Services.LLLoginService
                 string sender = ReadId(rows, 1);
                 byte[] ciphertext = (byte[])rows.GetValue(5);
                 byte[] plaintext = new byte[ciphertext.Length];
-                aes.Decrypt((byte[])rows.GetValue(3), ciphertext, (byte[])rows.GetValue(4),
-                    plaintext, AssociatedData(first, second, id, sender));
-                string[] content = JsonSerializer.Deserialize<string[]>(plaintext);
+                bool isAws = !rows.IsDBNull(9);
+                int offset = isAws ? 9 : 6;
+                DateTime? day = !rows.IsDBNull(offset) ? rows.GetDateTime(offset) : null;
+                string[] content;
+                try
+                {
+                    using AesGcm aes = day.HasValue
+                        ? (isAws ? awsKms : openBao).ForRead(day.Value, rows.GetString(offset + 1),
+                            rows.GetString(offset + 2))
+                        : LocalCipher();
+                    aes.Decrypt((byte[])rows.GetValue(3), ciphertext, (byte[])rows.GetValue(4),
+                        plaintext, AssociatedData(first, second, id, sender, day, isAws));
+                    content = JsonSerializer.Deserialize<string[]>(plaintext);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(plaintext);
+                }
                 result.Add(new OSDMap
                 {
                     ["conversation_id"] = OSD.FromString(first + "_" + second),
@@ -200,6 +258,8 @@ namespace OpenSim.Services.LLLoginService
 
         public void Purge()
         {
+            openBao?.Maintain();
+            awsKms?.Maintain();
             using MySqlConnection db = Connect();
             using MySqlCommand command = db.CreateCommand();
             command.CommandText = "DELETE FROM im_history WHERE created_at < @cutoff ORDER BY created_at LIMIT 1000";

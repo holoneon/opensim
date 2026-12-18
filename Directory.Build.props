@@ -9,5 +9,8 @@
     <PackageReference Include="MessagePack" Version="2.*" />
     <PackageReference Include="StackExchange.Redis" Version="2.*" />
   </ItemGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'OpenSim.Services.LLLoginService' Or '$(MSBuildProjectName)' == 'Robust'">
+    <PackageReference Include="AWSSDK.KeyManagementService" Version="4.0.101.4" />
+  </ItemGroup>
 </Project>
 
