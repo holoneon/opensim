@@ -172,7 +172,7 @@ namespace OpenSim.Region.ScriptEngine.Shared.Api
         protected int m_sleepMsOnXorBase64Strings = 300;
         protected int m_sleepMsOnSetParcelMusicURL = 2000;
         protected int m_sleepMsOnGetPrimMediaParams = 1000;
-        protected int m_sleepMsOnGetLinkMedia = 1000;
+        //protected int m_sleepMsOnGetLinkMedia = 1000;
         protected int m_sleepMsOnSetPrimMediaParams = 1000;
         protected int m_sleepMsOnSetLinkMedia = 1000;
         protected int m_sleepMsOnClearPrimMedia = 1000;
@@ -12313,7 +12313,7 @@ namespace OpenSim.Region.ScriptEngine.Shared.Api
 
         public LSL_List llGetLinkMedia(LSL_Integer link, LSL_Integer face, LSL_List rules)
         {
-            ScriptSleep(m_sleepMsOnGetLinkMedia);
+            //ScriptSleep(m_sleepMsOnGetLinkMedia);
             if (link == ScriptBaseClass.LINK_ROOT)
                 return GetPrimMediaParams(m_host.ParentGroup.RootPart, face, rules);
             else if (link == ScriptBaseClass.LINK_THIS)
