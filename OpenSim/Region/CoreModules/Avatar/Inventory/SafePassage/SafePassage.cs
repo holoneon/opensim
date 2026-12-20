@@ -1,4 +1,4 @@
-// Holoneon Safe Passage v0.2.3 - private pilot for OpenSim 0.9.3.1 / .NET 8.
+// Holoneon Safe Passage v0.2.4 - private pilot for OpenSim 0.9.3.1 / .NET 8.
 // No public endpoints, permission bypass, source deletion or automatic retries.
 using System;
 using System.Collections.Generic;
@@ -33,6 +33,7 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
         private int delayMs, maxItems, transferDelayMs;
         private List<FolderRow> lastFolders;
         private string lastIdentity;
+        private int lastItemIssueCount;
         private string selectedIdentity;
         private CancellationTokenSource running;
         private volatile string status = "Idle";
@@ -98,8 +99,8 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
             s.AddCommand("Safe Passage", this, "safe-passage test",
                 "safe-passage test <source-item-uuid> <destination-folder-uuid>",
                 "Explicitly copy one scanned copy/transfer item via OpenSim.", TestCommand);
-            s.AddCommand("Safe Passage", this, "safe-passage prepare", "safe-passage prepare",
-                "Persist last clean scan as a migration plan (no inventory writes).", PrepareCommand);
+            s.AddCommand("Safe Passage", this, "safe-passage prepare", "safe-passage prepare [allow-exclusions]",
+                "Persist scan as a migration plan; explicitly accept quarantined entries if needed.", PrepareCommand);
             s.AddCommand("Safe Passage", this, "safe-passage resume", "safe-passage resume [max-items]",
                 "Run or resume the persistent migration queue.", ResumeCommand);
             s.AddCommand("Safe Passage", this, "safe-passage pause", "safe-passage pause",
@@ -117,7 +118,7 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
                 "Select an authorized foreign/local avatar pair; never starts a transfer.", SelectCommand);
             s.AddCommand("Safe Passage", this, "safe-passage clear", "safe-passage clear",
                 "Deselect the pair without deleting its saved job or status URL.", ClearCommand);
-            Log.Info(Prefix + "Private pilot v0.2.3 enabled. " +
+            Log.Info(Prefix + "Private pilot v0.2.4 enabled. " +
                 (source == UUID.Zero ? "Use safe-passage select to choose a pair." : "Default pair configured."));
         }
 
@@ -155,6 +156,7 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
             lastScan = null;
             lastFolders = null;
             lastIdentity = null;
+            lastItemIssueCount = 0;
         }
 
         private void SelectCommand(string module, string[] args)
@@ -309,6 +311,9 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
             uint Current, uint Base, uint Next, uint Everyone, uint Group,
             bool SourceCreatorUuidMatches, string Category);
 
+        public sealed record ScanItemIssue(string Reason, string ItemId, string RequestedFolder,
+            string ReportedOwner, string ReportedParent, string FirstSeenFolder);
+
         private string Categorize(InventoryItemBase item)
         {
             if (item.AssetType == (int)AssetType.Link || item.AssetType == (int)AssetType.LinkFolder)
@@ -330,7 +335,7 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
 
         private async Task Scan(Scene s, CancellationToken ct)
         {
-            lock (gate) { lastScan = null; lastFolders = null; lastIdentity = null; }
+            lock (gate) { ResetSelectionScan(); }
             CheckPresence(s, false);
             string identity = SessionIdentity(s);
             var inv = s.InventoryService;
@@ -349,7 +354,9 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
             var seen = new HashSet<UUID>();
             var folders = new List<FolderRow>();
             var items = new Dictionary<UUID, ItemRow>();
-            var warnings = new List<string>();
+            var warnings = new List<string>(); // structural discrepancies remain blocking
+            var itemIssues = new List<ScanItemIssue>();
+            int receivedItemRows = 0;
             while (pending.Count > 0)
             {
                 ct.ThrowIfCancellationRequested();
@@ -373,10 +380,41 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
                 }
                 foreach (var item in content.Items)
                 {
-                    if (item.Owner != source || item.Folder != f.ID || items.ContainsKey(item.ID))
-                        throw new InvalidOperationException("Unexpected item owner/parent or duplicate UUID.");
-                    if (items.Count >= maxItems)
-                        throw new InvalidOperationException("Item limit exceeded.");
+                    // Count all response rows, including malformed or duplicate ones,
+                    // so this does not weaken the scan resource limit.
+                    if (++receivedItemRows > maxItems)
+                        throw new InvalidOperationException("Item response row limit exceeded.");
+                    ct.ThrowIfCancellationRequested();
+                    if (item == null || item.ID == UUID.Zero)
+                    {
+                        itemIssues.Add(new ScanItemIssue("missing-item-id", item?.ID.ToString(),
+                            f.ID.ToString(), item?.Owner.ToString(), item?.Folder.ToString(), null));
+                        continue;
+                    }
+
+                    bool duplicate = items.TryGetValue(item.ID, out ItemRow prior);
+                    bool wrongOwner = item.Owner != source;
+                    bool wrongParent = item.Folder != f.ID;
+                    if (duplicate)
+                        itemIssues.Add(new ScanItemIssue("duplicate-item-id", item.ID.ToString(),
+                            f.ID.ToString(), item.Owner.ToString(), item.Folder.ToString(), prior.Folder));
+                    if (wrongOwner)
+                        itemIssues.Add(new ScanItemIssue("unexpected-item-owner", item.ID.ToString(),
+                            f.ID.ToString(), item.Owner.ToString(), item.Folder.ToString(), null));
+                    if (wrongParent)
+                        itemIssues.Add(new ScanItemIssue("unexpected-item-parent", item.ID.ToString(),
+                            f.ID.ToString(), item.Owner.ToString(), item.Folder.ToString(), null));
+                    if (duplicate || wrongOwner || wrongParent)
+                    {
+                        // Quarantine the entire UUID, including an earlier apparently
+                        // valid occurrence. Store no asset/creator/name from invalid rows.
+                        string reason = duplicate ? "excluded-duplicate-item-id" :
+                            wrongOwner ? "excluded-invalid-owner" : "excluded-invalid-parent";
+                        items[item.ID] = new ItemRow(item.ID.ToString(),
+                            prior?.Folder ?? f.ID.ToString(), "[excluded inventory entry]",
+                            UUID.Zero.ToString(), -1, -1, "", "", 0, 0, 0, 0, 0, false, reason);
+                        continue;
+                    }
                     items.Add(item.ID, new ItemRow(item.ID.ToString(), f.ID.ToString(), item.Name,
                         item.AssetID.ToString(), item.AssetType, item.InvType, item.CreatorId,
                         item.CreatorData, item.CurrentPermissions, item.BasePermissions,
@@ -395,11 +433,14 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
                 sourceSessionIdentity = identity, folderCount = folders.Count, itemCount = items.Count,
                 sourceCreatorUuidMatches = items.Values.Count(x => x.SourceCreatorUuidMatches),
                 textures = items.Values.Count(x => x.AssetType == (int)AssetType.Texture),
-                categories, warnings, folders, items = items.Values.ToList(),
+                categories, warnings, receivedItemRows, itemIssueCount = itemIssues.Count,
+                quarantinedIds = items.Values.Count(x => x.Category.StartsWith("excluded-", StringComparison.Ordinal)),
+                itemIssueCategories = itemIssues.GroupBy(x => x.Reason).ToDictionary(g => g.Key, g => g.Count()),
+                itemIssues, folders, items = items.Values.ToList(),
                 limitations = "Metadata only. No asset existence or dependency verification. " +
                     "Remote connectors can return partial data or empty responses on some failures."
             });
-            // Do not permit a test using a scan with known discrepancies.
+            // Structural discrepancies block preparation; item-level issues are quarantined.
             lock (gate)
             {
                 if (warnings.Count == 0)
@@ -407,12 +448,20 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
                     lastScan = items;
                     lastFolders = folders;
                     lastIdentity = identity;
+                    lastItemIssueCount = itemIssues.Count;
                 }
             }
-            status = $"Scan finished: {folders.Count} folders, {items.Count} items, " +
-                $"{warnings.Count} warnings. Report: {path}";
+            status = $"Scan finished: {folders.Count} folders, {items.Count} distinct item UUIDs, " +
+                $"{receivedItemRows} response rows, {warnings.Count} structural warnings, " +
+                $"{itemIssues.Count} item issues. Report: {path}";
             Log.Info(Prefix + status);
             foreach (var pair in categories) Log.Info(Prefix + pair.Key + ": " + pair.Value);
+            foreach (var group in itemIssues.GroupBy(x => x.Reason))
+                Log.Warn(Prefix + group.Key + ": " + group.Count());
+            if (warnings.Count > 0)
+                Log.Warn(Prefix + "Structural warnings prevent preparing this scan.");
+            else if (itemIssues.Count > 0)
+                Log.Warn(Prefix + "Review itemIssues in the report. To explicitly accept quarantined exclusions, use safe-passage prepare allow-exclusions.");
         }
 
         private void TestCommand(string module, string[] args)
@@ -521,15 +570,21 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
 
         private void PrepareCommand(string module, string[] args)
         {
-            if (!Selected() || args.Length != 2) return;
+            if (!Selected()) return;
+            bool allowExclusions = args.Length == 3 && args[2] == "allow-exclusions";
+            if (args.Length != 2 && !allowExclusions)
+            {
+                Log.Warn(Prefix + "Usage: safe-passage prepare [allow-exclusions]");
+                return;
+            }
             Start((s, ct) =>
             {
-                Prepare(s, ct);
+                Prepare(s, ct, allowExclusions);
                 return Task.CompletedTask;
             });
         }
 
-        private void Prepare(Scene s, CancellationToken ct)
+        private void Prepare(Scene s, CancellationToken ct, bool allowExclusions)
         {
             CheckPresence(s, true);
             using var jobLock = LockJob();
@@ -537,7 +592,9 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
                 throw new InvalidOperationException("A job already exists. Use resume, not prepare.");
             if (lastScan == null || lastFolders == null || lastFolders.Count == 0 ||
                 lastIdentity != SessionIdentity(s))
-                throw new InvalidOperationException("Run a new clean scan with the source logged in.");
+                throw new InvalidOperationException("Run a new scan without structural warnings with the source logged in.");
+            if (lastItemIssueCount > 0 && !allowExclusions)
+                throw new InvalidOperationException("Review the scan's itemIssues; use prepare allow-exclusions to accept quarantine.");
             var root = s.InventoryService.GetRootFolder(destination);
             if (root == null || root.Owner != destination || root.ID == UUID.Zero)
                 throw new InvalidOperationException("Cannot identify local destination inventory root.");
