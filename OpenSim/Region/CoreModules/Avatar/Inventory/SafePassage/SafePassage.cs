@@ -1,4 +1,4 @@
-// Holoneon Safe Passage v0.2.4 - private pilot for OpenSim 0.9.3.1 / .NET 8.
+// Holoneon Safe Passage v0.2.6 - private pilot for OpenSim 0.9.3.1 / .NET 8.
 // No public endpoints, permission bypass, source deletion or automatic retries.
 using System;
 using System.Collections.Generic;
@@ -70,10 +70,6 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
             }
             statusDir = c.GetString("StatusDirectory", "").Trim();
             statusBaseUrl = c.GetString("StatusBaseURL", "").Trim();
-            Log.Info(Prefix + $"StatusDirectory: '{statusDir}'");
-            Log.Info(Prefix + $"StatusBaseURL: '{statusBaseUrl}'");
-            Log.Info(Prefix + $"Web status enabled: {WebEnabled}");
-
             if (!string.IsNullOrEmpty(statusDir) &&
                 (!Path.IsPathFullyQualified(statusDir) ||
                 !Uri.TryCreate(statusBaseUrl, UriKind.Absolute, out Uri webUrl) ||
@@ -85,13 +81,16 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
             }
             delayMs = Math.Clamp(c.GetInt("FolderDelayMs", 200), 100, 10000);
             transferDelayMs = Math.Clamp(c.GetInt("TransferDelayMs", 500), 100, 60000);
-            maxItems = Math.Clamp(c.GetInt("MaxItems", 100000), 1, 100000);
+            maxItems = Math.Clamp(c.GetInt("MaxItems", 200000), 1, 200000);
             enabled = true;
+            Log.Info(Prefix + (WebEnabled ? "Web status enabled: " + statusBaseUrl +
+                "; directory: " + statusDir : "Web status disabled."));
         }
 
         public void AddRegion(Scene s)
         {
-            if (!enabled || s.RegionInfo.RegionName != "Holoneon Safe Passage")
+            if (!enabled || (s.RegionInfo.RegionName != "Holoneon Safe Passage" &&
+                s.RegionInfo.RegionName != "Holoneon Safe Passage Two"))
                 return;
             scene = s;
             s.AddCommand("Safe Passage", this, "safe-passage scan", "safe-passage scan",
@@ -122,7 +121,8 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
                 "Select an authorized foreign/local avatar pair; never starts a transfer.", SelectCommand);
             s.AddCommand("Safe Passage", this, "safe-passage clear", "safe-passage clear",
                 "Deselect the pair without deleting its saved job or status URL.", ClearCommand);
-            Log.Info(Prefix + "Private pilot v0.2.4 enabled. " +
+            Log.Info(Prefix + $"Private pilot v0.2.6 enabled in {s.RegionInfo.RegionName}. " +
+                $"Maximum inventory response rows: {maxItems}. " +
                 (source == UUID.Zero ? "Use safe-passage select to choose a pair." : "Default pair configured."));
         }
 
@@ -387,7 +387,7 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
                     // Count all response rows, including malformed or duplicate ones,
                     // so this does not weaken the scan resource limit.
                     if (++receivedItemRows > maxItems)
-                        throw new InvalidOperationException("Item response row limit exceeded.");
+                        throw new InvalidOperationException($"Item response row limit exceeded ({maxItems}).");
                     ct.ThrowIfCancellationRequested();
                     if (item == null || item.ID == UUID.Zero)
                     {
@@ -723,10 +723,23 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
                 throw new InvalidOperationException("Session changed or permission enforcement disabled.");
         }
 
-        private async Task EnsureFolders(Scene s, MigrationPlan p, CancellationToken ct)
+        private async Task EnsureFolders(Scene s, MigrationPlan p, CancellationToken ct,
+            int eligible, int completed, int skipped)
         {
             var inv = s.InventoryService;
             var ready = new HashSet<string> { p.DestinationRoot };
+            int verifiedFolders = 0;
+            var progressTimer = System.Diagnostics.Stopwatch.StartNew();
+            void ReportFolders()
+            {
+                status = $"Preparing folders: {verifiedFolders}/{p.Folders.Count} verified.";
+                Log.Info(Prefix + status);
+                if (WebEnabled)
+                    PublishProgress(p.Items.Count, eligible, completed, skipped, 0,
+                        "running", verifiedFolders, p.Folders.Count);
+                progressTimer.Restart();
+            }
+            ReportFolders();
             foreach (var row in p.Folders)
             {
                 ct.ThrowIfCancellationRequested();
@@ -745,6 +758,9 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
                     f.Name != row.Name || f.Type != -1)
                     throw new InvalidOperationException("Destination folder could not be verified: " + id);
                 if (!ready.Add(row.TargetId)) throw new InvalidOperationException("Duplicate target folder.");
+                verifiedFolders++;
+                if (verifiedFolders == p.Folders.Count || progressTimer.ElapsedMilliseconds >= 5000)
+                    ReportFolders();
                 await Task.Delay(delayMs, ct);
             }
         }
@@ -778,7 +794,11 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
             int completed = states.Values.Count(x => x.State == "verified");
             int skipped = states.Values.Count(x => x.State == "skipped");
             int processed = 0;
-            await EnsureFolders(s, p, ct);
+            await EnsureFolders(s, p, ct, eligible.Count, completed, skipped);
+            status = "Destination folders verified; starting item transfers.";
+            Log.Info(Prefix + status);
+            if (WebEnabled)
+                PublishProgress(p.Items.Count, eligible.Count, completed, skipped, 0, "running");
             var inv = s.InventoryService;
             foreach (var row in eligible)
             {
@@ -977,7 +997,7 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
         }
 
         private void PublishProgress(int total, int eligible, int verified, int skipped,
-            int uncertain, string phase)
+            int uncertain, string phase, int? foldersVerified = null, int? folderTotal = null)
         {
             string token = GetStatusToken();
             string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
@@ -988,6 +1008,7 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
             {
                 phase, total, eligible, verified, skipped, excluded = total - eligible,
                 uncertain, pending = eligible - verified - skipped - uncertain,
+                foldersVerified, folderTotal,
                 updatedUtc = DateTime.UtcNow, assetDependenciesVerified = false
             };
             try
