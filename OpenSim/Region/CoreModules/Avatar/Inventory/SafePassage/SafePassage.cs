@@ -70,6 +70,10 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
             }
             statusDir = c.GetString("StatusDirectory", "").Trim();
             statusBaseUrl = c.GetString("StatusBaseURL", "").Trim();
+            Log.Info(Prefix + $"StatusDirectory: '{statusDir}'");
+            Log.Info(Prefix + $"StatusBaseURL: '{statusBaseUrl}'");
+            Log.Info(Prefix + $"Web status enabled: {WebEnabled}");
+
             if (!string.IsNullOrEmpty(statusDir) &&
                 (!Path.IsPathFullyQualified(statusDir) ||
                 !Uri.TryCreate(statusBaseUrl, UriKind.Absolute, out Uri webUrl) ||
