@@ -89,8 +89,8 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.SafePassage
 
         public void AddRegion(Scene s)
         {
-            if (!enabled || (s.RegionInfo.RegionName != "Holoneon Safe Passage" &&
-                s.RegionInfo.RegionName != "Holoneon Safe Passage Two"))
+            if (!enabled || !s.RegionInfo.RegionName.StartsWith(
+                "Holoneon Safe Passage", StringComparison.Ordinal))
                 return;
             scene = s;
             s.AddCommand("Safe Passage", this, "safe-passage scan", "safe-passage scan",
