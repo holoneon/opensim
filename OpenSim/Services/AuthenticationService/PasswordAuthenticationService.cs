@@ -72,7 +72,6 @@ namespace OpenSim.Services.AuthenticationService
         {
             realID = UUID.Zero;
 
-            m_log.DebugFormat("[AUTH SERVICE]: Authenticating for {0}, using {1} user account service present: {2}", principalID, password, m_UserAccountService != null);
             AuthenticationData data = m_Database.Get(principalID);
             UserAccount user = null;
             if (m_UserAccountService != null)
@@ -91,13 +90,8 @@ namespace OpenSim.Services.AuthenticationService
                 return String.Empty;
             }
 
-	    m_log.DebugFormat("[PASS AUTH]: retrieved hash: {0} salt: {1}",data.Data["passwordHash"].ToString(),
-				data.Data["passwordSalt"].ToString());
-
             string hashed = Util.Md5Hash(password + ":" +
                     data.Data["passwordSalt"].ToString());
-
-            m_log.DebugFormat("[PASS AUTH]: got {0}; hashed = {1}; stored = {2}", password, hashed, data.Data["passwordHash"].ToString());
 
             if (data.Data["passwordHash"].ToString() == hashed)
             {
@@ -135,22 +129,19 @@ namespace OpenSim.Services.AuthenticationService
                     continue;
                 }
 
-//                m_log.DebugFormat("[PASS AUTH]: Trying {0}", data.PrincipalID);
-
                 hashed = Util.Md5Hash(password + ":" +
                         data.Data["passwordSalt"].ToString());
 
                 if (data.Data["passwordHash"].ToString() == hashed)
                 {
-                    m_log.DebugFormat("[PASS AUTH]: {0} {1} impersonating {2}, proceeding with login", a.FirstName, a.LastName, principalID);
                     realID = a.PrincipalID;
                     return GetToken(principalID, lifetime);
                 }
                 else
                 {
                     m_log.DebugFormat(
-                        "[AUTH SERVICE]: Salted hash {0} of given password did not match salted hash of {1} for PrincipalID {2}.  Authentication failure.",
-                        hashed, data.Data["passwordHash"], data.PrincipalID);
+                        "[AUTH SERVICE]: Salted hash of given password did not match for PrincipalID {0}.  Authentication failure.",
+                        data.PrincipalID);
                 }
             }
 
