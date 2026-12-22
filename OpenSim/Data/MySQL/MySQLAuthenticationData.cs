@@ -36,7 +36,7 @@ using MySql.Data.MySqlClient;
 
 namespace OpenSim.Data.MySQL
 {
-    public class MySqlAuthenticationData : MySqlFramework, IAuthenticationData
+    public class MySqlAuthenticationData : MySqlFramework, IAuthenticationData, ILegacyPasswordMigration
     {
         private string m_Realm;
         private List<string> m_ColumnNames;
@@ -160,6 +160,35 @@ namespace OpenSim.Data.MySQL
             }
 
             return true;
+        }
+
+        // Replace only the exact legacy credential previously verified. Never
+        // use Store() here: it can update unrelated fields or insert a row.
+        public bool TryUpgradeLegacyPassword(UUID principalID, string expectedHash,
+            string expectedSalt, string verifier)
+        {
+            if (!LegacyViewerPasswordVerifier.IsSupportedVerifier(verifier) ||
+                String.IsNullOrEmpty(expectedHash) || expectedSalt == null)
+                return false;
+
+            using (MySqlConnection connection = new MySqlConnection(m_connectionString))
+            {
+                connection.Open();
+                using (MySqlCommand cmd = new MySqlCommand(
+                    "UPDATE `" + m_Realm + "` SET passwordVerifier = ?verifier, " +
+                    "passwordHash = '', passwordSalt = '' " +
+                    "WHERE UUID = ?principalID " +
+                    "AND (passwordVerifier IS NULL OR OCTET_LENGTH(passwordVerifier) = 0) " +
+                    "AND BINARY passwordHash = BINARY ?expectedHash " +
+                    "AND BINARY passwordSalt = BINARY ?expectedSalt", connection))
+                {
+                    cmd.Parameters.AddWithValue("?principalID", principalID.ToString());
+                    cmd.Parameters.AddWithValue("?expectedHash", expectedHash);
+                    cmd.Parameters.AddWithValue("?expectedSalt", expectedSalt);
+                    cmd.Parameters.AddWithValue("?verifier", verifier);
+                    return cmd.ExecuteNonQuery() == 1;
+                }
+            }
         }
 
         public bool SetDataItem(UUID principalID, string item, string value)

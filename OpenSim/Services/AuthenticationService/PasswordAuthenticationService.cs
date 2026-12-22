@@ -51,15 +51,92 @@ namespace OpenSim.Services.AuthenticationService
                 LogManager.GetLogger(
                 MethodBase.GetCurrentMethod().DeclaringType);
 
+        private readonly bool m_migrateLegacyPasswordsOnLogin;
+
+        private static bool MigrationEnabled(IConfigSource config)
+        {
+            return config.Configs["AuthenticationService"]?.GetBoolean(
+                "MigrateLegacyPasswordsOnLogin", false) ?? false;
+        }
+
+        private static string GetPasswordVerifier(AuthenticationData data)
+        {
+            if (data != null && data.Data != null &&
+                data.Data.TryGetValue("passwordVerifier", out object value))
+                return value?.ToString() ?? String.Empty;
+
+            return String.Empty;
+        }
+
         public PasswordAuthenticationService(IConfigSource config, IUserAccountService userService) :
                 base(config, userService)
         {
+            m_migrateLegacyPasswordsOnLogin = MigrationEnabled(config);
             m_log.Debug("[AUTH SERVICE]: Started with User Account access");
         }
 
         public PasswordAuthenticationService(IConfigSource config) :
                 base(config)
         {
+            m_migrateLegacyPasswordsOnLogin = MigrationEnabled(config);
+        }
+
+        private bool UpgradeVerifiedLegacyPassword(UUID principalID, string viewerHash,
+            AuthenticationData original)
+        {
+            // Migration is optional; unsupported providers or missing schema
+            // leave valid legacy accounts working, but are reported.
+            if (m_Database is not ILegacyPasswordMigration migration ||
+                !original.Data.ContainsKey("passwordVerifier"))
+            {
+                m_log.Warn("[AUTH SERVICE]: Argon2id migration unavailable for authentication datastore/schema");
+                return true;
+            }
+
+            // Use the digest that was just verified; do not MD5 it again.
+            // On resource exhaustion, defer migration, not authentication.
+            if (!LegacyViewerPasswordVerifier.TryCreate(viewerHash, out string verifier))
+            {
+                m_log.Warn("[AUTH SERVICE]: Argon2id migration deferred");
+                return true;
+            }
+
+            try
+            {
+                if (migration.TryUpgradeLegacyPassword(principalID,
+                    original.Data["passwordHash"].ToString(),
+                    original.Data["passwordSalt"].ToString(), verifier))
+                {
+                    m_log.InfoFormat("[AUTH SERVICE]: Migrated password to Argon2id for {0}", principalID);
+                    return true;
+                }
+
+                // A concurrent reset or migration won the compare-and-swap.
+                // Authenticate only against the freshly read credential, never
+                // the old snapshot, and do not enter the impersonation path.
+                AuthenticationData current = m_Database.Get(principalID);
+                if (current == null || current.Data == null)
+                    return false;
+
+                string currentVerifier = GetPasswordVerifier(current);
+                if (currentVerifier.Length != 0)
+                    return LegacyViewerPasswordVerifier.Verify(currentVerifier, viewerHash);
+
+                if (!current.Data.TryGetValue("passwordHash", out object hash) ||
+                    !current.Data.TryGetValue("passwordSalt", out object salt) ||
+                    String.IsNullOrEmpty(hash?.ToString()) || salt == null)
+                    return false;
+
+                return hash.ToString() == Util.Md5Hash(viewerHash + ":" + salt.ToString());
+            }
+            catch (Exception ex)
+            {
+                // Do not log query parameters, exception messages, verifiers
+                // or password-equivalent values.
+                m_log.WarnFormat("[AUTH SERVICE]: Argon2id migration database error ({0})",
+                    ex.GetType().Name);
+                return false;
+            }
         }
 
         public string Authenticate(UUID principalID, string password, int lifetime)
@@ -83,6 +160,17 @@ namespace OpenSim.Services.AuthenticationService
                 return String.Empty;
             }
 
+            // A populated modern verifier is authoritative. Never retry the
+            // old MD5 password or impersonation path after a failed check.
+            string verifier = GetPasswordVerifier(data);
+            if (verifier.Length != 0)
+            {
+                if (LegacyViewerPasswordVerifier.Verify(verifier, password))
+                    return GetToken(principalID, lifetime);
+
+                return String.Empty;
+            }
+
             if (!data.Data.ContainsKey("passwordHash") ||
                 !data.Data.ContainsKey("passwordSalt"))
             {
@@ -95,6 +183,10 @@ namespace OpenSim.Services.AuthenticationService
 
             if (data.Data["passwordHash"].ToString() == hashed)
             {
+                if (m_migrateLegacyPasswordsOnLogin &&
+                    !UpgradeVerifiedLegacyPassword(principalID, password, data))
+                    return String.Empty;
+
                 return GetToken(principalID, lifetime);
             }
 
@@ -121,7 +213,10 @@ namespace OpenSim.Services.AuthenticationService
             foreach (UserAccount a in accounts)
             {
                 data = m_Database.Get(a.PrincipalID);
+                // Migrated administrators cannot use the legacy
+                // impersonation mechanism. Review it separately for MFA.
                 if (data == null || data.Data == null ||
+                    GetPasswordVerifier(data).Length != 0 ||
                     !data.Data.ContainsKey("passwordHash") ||
                     !data.Data.ContainsKey("passwordSalt"))
                 {

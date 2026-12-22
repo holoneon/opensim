@@ -52,6 +52,7 @@ namespace OpenSim.Services.AuthenticationService
 
         protected IAuthenticationData m_Database;
         protected IUserAccountService m_UserAccountService = null;
+        private readonly bool m_useArgon2idForNewPasswords;
 
         public AuthenticationServiceBase(IConfigSource config, IUserAccountService acct) : this(config)
         {
@@ -70,6 +71,8 @@ namespace OpenSim.Services.AuthenticationService
             IConfig authConfig = config.Configs["AuthenticationService"];
             if (authConfig != null)
             {
+                m_useArgon2idForNewPasswords =
+                    authConfig.GetBoolean("UseArgon2idForNewPasswords", false);
                 dllName = authConfig.GetString("StorageProvider", dllName);
                 connString = authConfig.GetString("ConnectionString", connString);
                 realm = authConfig.GetString("Realm", realm);
@@ -111,10 +114,33 @@ namespace OpenSim.Services.AuthenticationService
 
         public virtual bool SetPassword(UUID principalID, string password)
         {
-            string passwordSalt = Util.Md5Hash(UUID.Random().ToString());
-            string md5PasswdHash = Util.Md5Hash(Util.Md5Hash(password) + ":" + passwordSalt);
+            if (password == null)
+                return false;
 
+            string viewerHash = Util.Md5Hash(password);
             AuthenticationData auth = m_Database.Get(principalID);
+            bool existingModernVerifier = auth != null && auth.Data != null &&
+                auth.Data.TryGetValue("passwordVerifier", out object currentVerifier) &&
+                !String.IsNullOrEmpty(currentVerifier?.ToString());
+            bool useArgon2id = m_useArgon2idForNewPasswords || existingModernVerifier;
+
+            string verifier = null;
+            if (useArgon2id)
+            {
+                if (auth != null && (auth.Data == null || !auth.Data.ContainsKey("passwordVerifier")))
+                {
+                    m_log.Error("[AUTHENTICATION DB]: Missing passwordVerifier column");
+                    return false;
+                }
+
+                // Never write a legacy credential if Argon2id creation fails.
+                if (!LegacyViewerPasswordVerifier.TryCreate(viewerHash, out verifier))
+                {
+                    m_log.Warn("[AUTHENTICATION DB]: Unable to create Argon2id verifier");
+                    return false;
+                }
+            }
+
             if (auth == null)
             {
                 auth = new AuthenticationData();
@@ -123,8 +149,22 @@ namespace OpenSim.Services.AuthenticationService
                 auth.Data["accountType"] = "UserAccount";
                 auth.Data["webLoginKey"] = UUID.Zero.ToString();
             }
-            auth.Data["passwordHash"] = md5PasswdHash;
-            auth.Data["passwordSalt"] = passwordSalt;
+            if (useArgon2id)
+            {
+                // All three fields are stored by the same database update.
+                auth.Data["passwordVerifier"] = verifier;
+                auth.Data["passwordHash"] = String.Empty;
+                auth.Data["passwordSalt"] = String.Empty;
+            }
+            else
+            {
+                string passwordSalt = Util.Md5Hash(UUID.Random().ToString());
+                auth.Data["passwordHash"] = Util.Md5Hash(viewerHash + ":" + passwordSalt);
+                auth.Data["passwordSalt"] = passwordSalt;
+
+                // Do not write a stale NULL/empty verifier back when disabled.
+                auth.Data.Remove("passwordVerifier");
+            }
             if (!m_Database.Store(auth))
             {
                 m_log.DebugFormat("[AUTHENTICATION DB]: Failed to store authentication data");
@@ -161,13 +201,30 @@ namespace OpenSim.Services.AuthenticationService
 
         public virtual bool SetAuthInfo(AuthInfo info)
         {
+            AuthenticationData current = m_Database.Get(info.PrincipalID);
+            bool modern = current != null && current.Data != null &&
+                current.Data.TryGetValue("passwordVerifier", out object verifier) &&
+                !String.IsNullOrEmpty(verifier?.ToString());
+
+            // AuthInfo exposes only legacy hash/salt fields. Never allow it
+            // to reintroduce a legacy credential for a modern account.
+            if (modern && (!String.IsNullOrEmpty(info.PasswordHash) ||
+                !String.IsNullOrEmpty(info.PasswordSalt)))
+            {
+                m_log.Warn("[AUTHENTICATION DB]: Legacy credential update rejected for Argon2id account");
+                return false;
+            }
+
             AuthenticationData auth = new AuthenticationData();
             auth.PrincipalID = info.PrincipalID;
             auth.Data = new System.Collections.Generic.Dictionary<string, object>();
             auth.Data["accountType"] = info.AccountType;
             auth.Data["webLoginKey"] = info.WebLoginKey;
-            auth.Data["passwordHash"] = info.PasswordHash;
-            auth.Data["passwordSalt"] = info.PasswordSalt;
+            if (!modern)
+            {
+                auth.Data["passwordHash"] = info.PasswordHash;
+                auth.Data["passwordSalt"] = info.PasswordSalt;
+            }
 
             if (!m_Database.Store(auth))
             {

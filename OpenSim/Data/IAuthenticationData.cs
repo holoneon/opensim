@@ -38,6 +38,13 @@ namespace OpenSim.Data
         public Dictionary<string, object> Data;
     }
 
+    // Optional capability for a compare-and-swap password upgrade.
+    public interface ILegacyPasswordMigration
+    {
+        bool TryUpgradeLegacyPassword(UUID principalID, string expectedHash,
+            string expectedSalt, string verifier);
+    }
+
     /// <summary>
     /// An interface for connecting to the authentication datastore
     /// </summary>

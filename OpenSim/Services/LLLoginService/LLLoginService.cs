@@ -103,6 +103,7 @@ namespace OpenSim.Services.LLLoginService
         protected string m_AutoCreateHashSecret;
         protected string m_AutoCreateConnectionString;
         protected string m_AutoCreateDefaultAvatarModel;
+        private readonly bool m_useArgon2idForNewPasswords;
 
         protected bool m_allowDuplicatePresences = false;
         protected string m_messageKey;
@@ -114,6 +115,8 @@ namespace OpenSim.Services.LLLoginService
 
         public LLLoginService(IConfigSource config, ISimulationService simService, ILibraryService libraryService)
         {
+            m_useArgon2idForNewPasswords =
+                config.Configs["AuthenticationService"]?.GetBoolean("UseArgon2idForNewPasswords", false) ?? false;
             m_LoginServerConfig = config.Configs["LoginService"];
             if (m_LoginServerConfig is null)
                 throw new Exception(string.Format("No section LoginService in config file"));
@@ -485,7 +488,6 @@ namespace OpenSim.Services.LLLoginService
                     account = AutoCreateUserViaPlugin(
                         firstName,
                         lastName,
-                        passwd,
                         string.Empty,
                         scopeID);
 
@@ -1498,10 +1500,34 @@ namespace OpenSim.Services.LLLoginService
                 }
             }
         
-            string passwordSalt = Util.Md5Hash(UUID.Random().ToString());
-            string passwordHash = Util.Md5Hash(viewerHash + ":" + passwordSalt);
-        
-            const string sql = @"
+            string passwordSalt = String.Empty;
+            string passwordHash = String.Empty;
+            string passwordVerifier = null;
+
+            if (m_useArgon2idForNewPasswords)
+            {
+                if (!LegacyViewerPasswordVerifier.TryCreate(viewerHash, out passwordVerifier))
+                {
+                    reason = "unable to create Argon2id verifier";
+                    return false;
+                }
+            }
+            else
+            {
+                passwordSalt = Util.Md5Hash(UUID.Random().ToString());
+                passwordHash = Util.Md5Hash(viewerHash + ":" + passwordSalt);
+            }
+
+            string sql = m_useArgon2idForNewPasswords ? @"
+                UPDATE auth
+                SET
+                    passwordVerifier = @passwordVerifier,
+                    passwordHash = '',
+                    passwordSalt = '',
+                    webLoginKey = @webLoginKey,
+                    accountType = @accountType
+                WHERE UUID = @uuid;
+            " : @"
                 UPDATE auth
                 SET
                     passwordHash = @passwordHash,
@@ -1510,7 +1536,7 @@ namespace OpenSim.Services.LLLoginService
                     accountType = @accountType
                 WHERE UUID = @uuid;
             ";
-        
+
             try
             {
                 using (MySqlConnection conn = new MySqlConnection(m_AutoCreateConnectionString))
@@ -1520,8 +1546,13 @@ namespace OpenSim.Services.LLLoginService
                     using (MySqlCommand cmd = new MySqlCommand(sql, conn))
                     {
                         cmd.Parameters.AddWithValue("@uuid", principalID.ToString());
-                        cmd.Parameters.AddWithValue("@passwordHash", passwordHash);
-                        cmd.Parameters.AddWithValue("@passwordSalt", passwordSalt);
+                        if (m_useArgon2idForNewPasswords)
+                            cmd.Parameters.AddWithValue("@passwordVerifier", passwordVerifier);
+                        else
+                        {
+                            cmd.Parameters.AddWithValue("@passwordHash", passwordHash);
+                            cmd.Parameters.AddWithValue("@passwordSalt", passwordSalt);
+                        }
                         cmd.Parameters.AddWithValue("@webLoginKey", UUID.Zero.ToString());
                         cmd.Parameters.AddWithValue("@accountType", "UserAccount");
         
@@ -1539,12 +1570,12 @@ namespace OpenSim.Services.LLLoginService
             }
             catch (Exception e)
             {
-                reason = e.Message;
+                reason = "authentication database write failed";
         
                 m_log.ErrorFormat(
                     "[LLOGIN SERVICE]: Failed to set viewer password hash for {0}: {1}",
                     principalID,
-                    e);
+                    e.GetType().Name);
         
                 return false;
             }
@@ -1554,15 +1585,15 @@ namespace OpenSim.Services.LLLoginService
         private UserAccount AutoCreateUserViaPlugin(
             string firstName,
             string lastName,
-            string password,
             string email,
             UUID scopeID)
         {
             try
             {
                 Type serviceType = m_UserAccountService.GetType();
-		if (password.StartsWith("$1$"))
-			password = password.Remove(0, 3);
+                // Unusable random temporary password until the viewer's
+                // actual credential has been written by the direct setter.
+                string password = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
 
                 // Local UserAccountService signature:
                 // CreateUser(UUID scopeID, UUID principalID, string firstName,
@@ -1590,7 +1621,7 @@ namespace OpenSim.Services.LLLoginService
                             UUID.Random(),
                             firstName,
                             lastName,
-                            password, // replace this because it's already hashed - after return
+                            password, // random temporary password; replaced after return
                             email,
                             m_AutoCreateDefaultAvatarModel
                         });
@@ -1619,7 +1650,7 @@ namespace OpenSim.Services.LLLoginService
                         {
                             firstName,
                             lastName,
-                            password, // replace this because it's already hashed - after return
+                            password, // random temporary password; replaced after return
                             email,
                             scopeID
                         });
