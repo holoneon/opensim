@@ -26,6 +26,9 @@
  */
 
 using System;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Collections.Generic;
 using OpenMetaverse;
 using OpenSim.Services.Interfaces;
@@ -45,7 +48,7 @@ namespace OpenSim.Services.AuthenticationService
     // verifiable identification.
     //
     public class PasswordAuthenticationService :
-            AuthenticationServiceBase, IAuthenticationService
+            AuthenticationServiceBase, IAuthenticationService, IViewerMfaAuthenticationService
     {
         private static readonly ILog m_log =
                 LogManager.GetLogger(
@@ -139,6 +142,70 @@ namespace OpenSim.Services.AuthenticationService
             }
         }
 
+        public bool ViewerMfaReady => m_Database is IViewerMfaData mfa && mfa.ViewerMfaReady;
+
+        private static byte[] DecodeMfaValue(string value)
+        {
+            if (value == null || value.Length != 43 ||
+                !Regex.IsMatch(value, @"\A[A-Za-z0-9_-]{43}\z"))
+                return null;
+            byte[] bytes = Convert.FromBase64String(value.Replace('-', '+').Replace('_', '/') + "=");
+            string canonical = Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            return canonical == value ? bytes : null;
+        }
+
+        public string AuthenticateViewer(UUID principalID, string password, int lifetime,
+            string challenge, string attempt, string secret, out UUID realID,
+            out bool required, out string newAttempt)
+        {
+            realID = UUID.Zero;
+            required = false;
+            newAttempt = null;
+            if (m_Database is not IViewerMfaData mfa || mfa.RequiredViewerMfaAccount(principalID) is not string account)
+                return Authenticate(principalID, password, lifetime, out realID);
+
+            AuthenticationData data = m_Database.Get(principalID);
+            if (data?.Data == null || password == null || password.Length != 32 ||
+                !Regex.IsMatch(password, @"\A[0-9a-f]{32}\z"))
+                return String.Empty;
+
+            // Check the password without issuing an authentication token.
+            string verifier = GetPasswordVerifier(data);
+            bool valid = verifier.Length != 0 ?
+                LegacyViewerPasswordVerifier.Verify(verifier, password) :
+                data.Data.TryGetValue("passwordHash", out object hash) &&
+                data.Data.TryGetValue("passwordSalt", out object salt) &&
+                !String.IsNullOrEmpty(hash?.ToString()) && salt != null &&
+                hash.ToString() == Util.Md5Hash(password + ":" + salt.ToString());
+            if (!valid)
+                return String.Empty;
+
+            if (String.IsNullOrEmpty(attempt) && String.IsNullOrEmpty(secret))
+            {
+                required = true;
+                byte[] digest = DecodeMfaValue(challenge);
+                if (digest == null)
+                    return String.Empty;
+                string id = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                if (mfa.CreateViewerMfaAttempt(principalID, account, id, digest))
+                    newAttempt = id;
+                return String.Empty;
+            }
+
+            if (!String.IsNullOrEmpty(challenge) || attempt == null || attempt.Length != 64 ||
+                !Regex.IsMatch(attempt, @"\A[0-9a-f]{64}\z") || DecodeMfaValue(secret) == null)
+                return String.Empty;
+
+            byte[] proof = SHA256.HashData(Encoding.ASCII.GetBytes(secret));
+            string token = UUID.Random().ToString();
+            if (!mfa.ConsumeViewerMfaAndIssueToken(principalID, attempt, proof, data, token, lifetime))
+                return String.Empty;
+
+            // Only migrate after both factors have succeeded. Migration is
+            // deferred for MFA accounts until an explicit password reset.
+            return token;
+        }
+
         public string Authenticate(UUID principalID, string password, int lifetime)
         {
             UUID realID;
@@ -148,6 +215,8 @@ namespace OpenSim.Services.AuthenticationService
         public string Authenticate(UUID principalID, string password, int lifetime, out UUID realID)
         {
             realID = UUID.Zero;
+            if (RequiresViewerMfa(principalID))
+                return String.Empty;
 
             AuthenticationData data = m_Database.Get(principalID);
             UserAccount user = null;
@@ -212,6 +281,8 @@ namespace OpenSim.Services.AuthenticationService
 
             foreach (UserAccount a in accounts)
             {
+                if (RequiresViewerMfa(a.PrincipalID))
+                    continue;
                 data = m_Database.Get(a.PrincipalID);
                 // Migrated administrators cannot use the legacy
                 // impersonation mechanism. Review it separately for MFA.

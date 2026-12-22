@@ -236,8 +236,16 @@ namespace OpenSim.Services.AuthenticationService
             return true;
         }
 
+        protected bool RequiresViewerMfa(UUID principalID)
+        {
+            return m_Database is IViewerMfaData mfa &&
+                mfa.RequiredViewerMfaAccount(principalID) != null;
+        }
+
         protected string GetToken(UUID principalID, int lifetime)
         {
+            if (RequiresViewerMfa(principalID))
+                return String.Empty;
             UUID token = UUID.Random();
 
             if (m_Database.SetToken(principalID, token.ToString(), lifetime))

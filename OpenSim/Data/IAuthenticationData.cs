@@ -38,6 +38,16 @@ namespace OpenSim.Data
         public Dictionary<string, object> Data;
     }
 
+    public interface IViewerMfaData
+    {
+        bool ViewerMfaReady { get; }
+        string RequiredViewerMfaAccount(UUID principalID);
+        bool CreateViewerMfaAttempt(UUID principalID, string accountID, string attempt,
+            byte[] challenge);
+        bool ConsumeViewerMfaAndIssueToken(UUID principalID, string attempt,
+            byte[] challenge, AuthenticationData credential, string token, int lifetime);
+    }
+
     // Optional capability for a compare-and-swap password upgrade.
     public interface ILegacyPasswordMigration
     {

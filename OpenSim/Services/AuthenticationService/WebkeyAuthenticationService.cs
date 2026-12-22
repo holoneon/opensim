@@ -68,6 +68,8 @@ namespace OpenSim.Services.AuthenticationService
 
         public string Authenticate(UUID principalID, string password, int lifetime)
         {
+            if (RequiresViewerMfa(principalID))
+                return String.Empty;
             if (new UUID(password).IsZero())
             {
                 m_log.DebugFormat("[AUTH SERVICE]: UUID.Zero is not a valid web_login_key on PrincipalID {0}", principalID);
@@ -88,7 +90,7 @@ namespace OpenSim.Services.AuthenticationService
                         }
                         else
                         {
-                            m_log.DebugFormat("[AUTH SERVICE]: web login auth failed, got PrincipalID {0} gave {1} instead of {2}", principalID, password, key);
+                            m_log.DebugFormat("[AUTH SERVICE]: web login auth failed for PrincipalID {0}", principalID);
                         }
                     }else{
                         m_log.DebugFormat("[AUTH SERVICE]: no col webLoginKey in passwd.db");

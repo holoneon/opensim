@@ -124,6 +124,35 @@ namespace OpenSim.Services.LLLoginService
         }
     }
 
+    public class LLViewerMfaChallengeResponse : LLFailedLoginResponse
+    {
+        private readonly string m_attempt;
+        private readonly string m_url;
+
+        public LLViewerMfaChallengeResponse(string attempt, string url)
+            : base("holoneon_mfa_required", "Approve this login with your passkey, then continue in the viewer.", "false")
+        {
+            m_attempt = attempt;
+            m_url = url;
+        }
+
+        public override Hashtable ToHashtable()
+        {
+            Hashtable map = base.ToHashtable();
+            map["holoneon_mfa_attempt"] = m_attempt;
+            map["holoneon_mfa_url"] = m_url;
+            return map;
+        }
+
+        public override OSD ToOSDMap()
+        {
+            OSDMap map = (OSDMap)base.ToOSDMap();
+            map["holoneon_mfa_attempt"] = OSD.FromString(m_attempt);
+            map["holoneon_mfa_url"] = OSD.FromString(m_url);
+            return map;
+        }
+    }
+
     /// <summary>
     /// A class to handle LL login response.
     /// </summary>

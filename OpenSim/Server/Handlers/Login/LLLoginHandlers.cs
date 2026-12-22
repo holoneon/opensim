@@ -112,7 +112,6 @@ if (requestData!=null)
                     else if (requestData.ContainsKey("web_login_key"))
                     {
                         passwd = "$1$" + requestData["web_login_key"].ToString();
-                        m_log.InfoFormat("[LOGIN]: XMLRPC Login Req key {0}", passwd);
                     }
                     string startLocation = string.Empty;
                     UUID scopeID = UUID.Zero;
@@ -141,7 +140,12 @@ if (requestData!=null)
                     m_log.InfoFormat("[MY DEBUG]: XMLRPC Login Requested for {0} {1}, starting in {2}, using {3}", first, last, startLocation, clientVersion);
 
                     LoginResponse reply = null;
-                    reply = m_LocalService.Login(first, last, passwd, startLocation, scopeID, clientVersion, channel, mac, id0, remoteClient);
+                    if (m_LocalService is IViewerMfaLoginService mfa)
+                        reply = mfa.LoginWithViewerMfa(first, last, passwd, startLocation, scopeID, clientVersion,
+                            channel, mac, id0, remoteClient, requestData["holoneon_mfa_challenge"] as string,
+                            requestData["holoneon_mfa_attempt"] as string, requestData["holoneon_mfa_secret"] as string);
+                    else
+                        reply = m_LocalService.Login(first, last, passwd, startLocation, scopeID, clientVersion, channel, mac, id0, remoteClient);
 
                     XmlRpcResponse response = new XmlRpcResponse();
                     response.Value = reply.ToHashtable();
@@ -227,9 +231,17 @@ if (requestData!=null)
                     m_log.Info("[LOGIN]: LLSD Login Requested for: '" + first + "' '" + last + "' / " + startLocation);
 
                     LoginResponse reply = null;
-                    reply = m_LocalService.Login(first, last, passwd, startLocation, scopeID,
-                        map["version"].AsString(), map["channel"].AsString(), map["mac"].AsString(),
-                        map["id0"].AsString(), remoteClient);
+                    if (m_LocalService is IViewerMfaLoginService mfa)
+                        reply = mfa.LoginWithViewerMfa(first, last, passwd, startLocation, scopeID,
+                            map["version"].AsString(), map["channel"].AsString(), map["mac"].AsString(),
+                            map["id0"].AsString(), remoteClient,
+                            map.TryGetValue("holoneon_mfa_challenge", out OSD challenge) ? challenge.AsString() : null,
+                            map.TryGetValue("holoneon_mfa_attempt", out OSD attempt) ? attempt.AsString() : null,
+                            map.TryGetValue("holoneon_mfa_secret", out OSD secret) ? secret.AsString() : null);
+                    else
+                        reply = m_LocalService.Login(first, last, passwd, startLocation, scopeID,
+                            map["version"].AsString(), map["channel"].AsString(), map["mac"].AsString(),
+                            map["id0"].AsString(), remoteClient);
                     return reply.ToOSDMap();
                 }
             }

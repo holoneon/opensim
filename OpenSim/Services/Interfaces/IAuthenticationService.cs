@@ -58,6 +58,14 @@ namespace OpenSim.Services.Interfaces
     // or any other components that need
     // verifiable identification.
     //
+    public interface IViewerMfaAuthenticationService
+    {
+        bool ViewerMfaReady { get; }
+        string AuthenticateViewer(UUID principalID, string password, int lifetime,
+            string challenge, string attempt, string secret, out UUID realID,
+            out bool required, out string newAttempt);
+    }
+
     public interface IAuthenticationService
     {
         //////////////////////////////////////////////////////

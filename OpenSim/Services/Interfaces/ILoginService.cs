@@ -45,6 +45,13 @@ namespace OpenSim.Services.Interfaces
     {
     }
 
+    public interface IViewerMfaLoginService
+    {
+        LoginResponse LoginWithViewerMfa(string firstName, string lastName, string passwd, string startLocation,
+            UUID scopeID, string clientVersion, string channel, string mac, string id0, IPEndPoint clientIP,
+            string challenge, string attempt, string secret);
+    }
+
     public interface ILoginService
     {
         LoginResponse Login(string firstName, string lastName, string passwd, string startLocation, UUID scopeID,

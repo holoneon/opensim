@@ -49,7 +49,7 @@ using OpenSim.Services.Connectors.Hypergrid;
 
 namespace OpenSim.Services.LLLoginService
 {
-    public class LLLoginService : ILoginService
+    public class LLLoginService : ILoginService, IViewerMfaLoginService
     {
         private static readonly ILog m_log = LogManager.GetLogger(MethodBase.GetCurrentMethod().DeclaringType);
         private static readonly string LogHeader = "[LLOGIN SERVICE]";
@@ -59,6 +59,8 @@ namespace OpenSim.Services.LLLoginService
         protected IUserAccountService m_UserAccountService;
         protected IGridUserService m_GridUserService;
         protected IAuthenticationService m_AuthenticationService;
+        private readonly string m_viewerMfaApprovalUrl;
+
         protected IInventoryService m_InventoryService;
         protected IInventoryService m_HGInventoryService;
         protected IGridService m_GridService;
@@ -259,6 +261,17 @@ namespace OpenSim.Services.LLLoginService
             m_GridUserService = ServerUtils.LoadPlugin<IGridUserService>(gridUserService, args);
             object[] authArgs = new object[] { config, m_UserAccountService };
             m_AuthenticationService = ServerUtils.LoadPlugin<IAuthenticationService>(authService, authArgs);
+            IConfig mfaConfig = config.Configs["ViewerMFA"];
+            if (mfaConfig?.GetBoolean("Enabled", false) == true)
+            {
+                if (m_AuthenticationService is not IViewerMfaAuthenticationService mfa || !mfa.ViewerMfaReady)
+                    throw new InvalidOperationException("ViewerMFA requires PasswordAuthenticationService and the MariaDB MFA tables");
+                string url = mfaConfig.GetString("ApprovalUrl", "");
+                if (!Uri.TryCreate(url, UriKind.Absolute, out Uri approval) || approval.Scheme != Uri.UriSchemeHttps ||
+                    approval.Query.Length != 0 || approval.Fragment.Length != 0 || approval.UserInfo.Length != 0)
+                    throw new InvalidOperationException("ViewerMFA ApprovalUrl must be an HTTPS URL without query or fragment");
+                m_viewerMfaApprovalUrl = approval.AbsoluteUri;
+            }
             m_InventoryService = ServerUtils.LoadPlugin<IInventoryService>(invService, args);
 
             if (!string.IsNullOrWhiteSpace(gridService))
@@ -371,6 +384,14 @@ namespace OpenSim.Services.LLLoginService
         public LoginResponse Login(string firstName, string lastName, string passwd, string startLocation, UUID scopeID,
             string clientVersion, string channel, string mac, string id0, IPEndPoint clientIP)
         {
+            return LoginWithViewerMfa(firstName, lastName, passwd, startLocation, scopeID,
+                clientVersion, channel, mac, id0, clientIP, null, null, null);
+        }
+
+        public LoginResponse LoginWithViewerMfa(string firstName, string lastName, string passwd, string startLocation,
+            UUID scopeID, string clientVersion, string channel, string mac, string id0, IPEndPoint clientIP,
+            string challenge, string attempt, string secret)
+        {
             bool success;
             UUID session = UUID.Random();
 
@@ -459,7 +480,7 @@ namespace OpenSim.Services.LLLoginService
 
 		    //For HOLO: if user account does not exist, create it. This allows an easy way for users to create new grid accounts.
 
-		    m_log.DebugFormat("[LLOGIN SERVICE]: the password sent by client: {0}",passwd);
+
 
                     if (!m_AutoCreateAccounts)
                     {
@@ -563,7 +584,22 @@ namespace OpenSim.Services.LLLoginService
                 else
                     passwd = Util.Md5Hash(passwd);
 
-                string token = m_AuthenticationService.Authenticate(account.PrincipalID, passwd, 30, out UUID realID);
+                string token;
+                UUID realID;
+                if (m_viewerMfaApprovalUrl != null && m_AuthenticationService is IViewerMfaAuthenticationService mfa)
+                {
+                    token = mfa.AuthenticateViewer(account.PrincipalID, passwd, 30,
+                        challenge, attempt, secret, out realID, out bool required, out string newAttempt);
+                    if (required)
+                    {
+                        if (newAttempt != null)
+                            return new LLViewerMfaChallengeResponse(newAttempt, m_viewerMfaApprovalUrl + "?attempt=" + newAttempt);
+                        return new LLFailedLoginResponse("key",
+                            "This account requires passkey verification. Use an MFA-compatible Holoneon viewer, or retry later.", "false");
+                    }
+                }
+                else
+                    token = m_AuthenticationService.Authenticate(account.PrincipalID, passwd, 30, out realID);
                 UUID secureSession = UUID.Zero;
                 if (string.IsNullOrWhiteSpace(token) || !UUID.TryParse(token, out secureSession))
                 {
