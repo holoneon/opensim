@@ -1027,6 +1027,11 @@ namespace OpenSim.Region.Framework.Scenes
             public int transactionID = 0;
             public int amountDebited = 0;
 
+            // Optional settlement hook for money modules that require payment
+            // to happen after land validation and before ownership changes.
+            // Invoked by the land module under its land-list lock.
+            public Func<bool> TrySettleEconomy;
+
             public LandBuyArgs(UUID pagentId, UUID pgroupId, bool pfinal, bool pgroupOwned,
                 bool premoveContribution, int pparcelLocalID, int pparcelArea, int pparcelPrice,
                 bool pauthenticated)

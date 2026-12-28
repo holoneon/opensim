@@ -1739,7 +1739,42 @@ namespace OpenSim.Region.CoreModules.World.Land
 
         public void EventManagerOnLandBuy(Object o, EventManager.LandBuyArgs e)
         {
-            if (e.economyValidated && e.landValidated)
+            if (!e.landValidated)
+                return;
+
+            // A deferred settlement must run under the same lock as the
+            // ownership update, so competing buys cannot both debit wallets.
+            if (e.TrySettleEconomy != null)
+            {
+                ILandObject saleLand;
+                lock (m_landList)
+                {
+                    if (!m_landList.TryGetValue(e.parcelLocalID, out saleLand) || saleLand is null)
+                        return;
+
+                    LandData data = saleLand.LandData;
+                    if (!e.final || !m_scene.RegionInfo.RegionSettings.AllowLandResell ||
+                        data.OwnerID != e.parcelOwnerID || data.OwnerID == e.agentId ||
+                        data.SalePrice != e.parcelPrice || data.Area != e.parcelArea ||
+                        (data.Flags & (uint)ParcelFlags.ForSale) == 0 ||
+                        (!data.AuthBuyerID.IsZero() && data.AuthBuyerID != e.agentId))
+                        return;
+
+                    if (!e.TrySettleEconomy())
+                        return;
+
+                    e.economyValidated = true;
+                    saleLand.UpdateLandSold(e.agentId, e.groupId, e.groupOwned,
+                        (uint)e.transactionID, e.parcelPrice, e.parcelArea);
+                }
+
+                m_scene.ForEachClient(SendParcelOverlay);
+                saleLand.SendLandUpdateToAvatars();
+                return;
+            }
+
+            // Preserve the existing behavior for other economy modules.
+            if (e.economyValidated)
             {
                 ILandObject land;
                 lock (m_landList)

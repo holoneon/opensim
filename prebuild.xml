@@ -1912,6 +1912,40 @@
     
     <!-- Addons -->
 
+	<Project name="OpenSim.Addons.FionasBits"
+	         path="OpenSim/Addons/FionasBits"
+	         type="Library">
+	
+	  <Configuration name="Debug">
+	    <Options>
+	      <OutputPath>../../../bin/</OutputPath>
+	    </Options>
+	  </Configuration>
+	
+	  <Configuration name="Release">
+	    <Options>
+	      <OutputPath>../../../bin/</OutputPath>
+	    </Options>
+	  </Configuration>
+	
+	  <ReferencePath>../../../bin/</ReferencePath>
+	
+	  <Reference name="Nini"/>
+	  <Reference name="Mono.Addins"/>
+	  <Reference name="MySql.Data"/>
+	  <Reference name="log4net"/>
+	  <Reference name="OpenMetaverse"/>
+	  <Reference name="OpenMetaverseTypes"/>
+	  <Reference name="OpenSim.Framework"/>
+	  <Reference name="OpenSim.Framework.Servers.HttpServer"/>
+	  <Reference name="OpenSim.Services.Interfaces"/>
+	  <Reference name="OpenSim.Region.Framework"/>
+	
+	  <Files>
+	    <Match pattern="*.cs" recurse="false"/>
+	  </Files>
+	</Project>
+
     <Project name="OpenSim.Addons.OfflineIM" path="OpenSim/Addons/OfflineIM" type="Library">
       <Configuration name="Debug">
         <Options>
