@@ -219,6 +219,10 @@ namespace OpenSim.Region.PhysicsModule.ubOde
         public float maximumMassObject = 10000.01f;
         public float geomDefaultDensity = 10.0f;
 
+        // Zero disables a limit, preserving existing behavior by default.
+        public int MaxPhysicsMeshTriangles { get; private set; }
+        public int MaxPhysicsMeshVertices { get; private set; }
+
         public float maximumAngularVelocity = 12.0f; // default 12rad/s
         public float maxAngVelocitySQ = 144f;   // squared value
 
@@ -448,6 +452,8 @@ namespace OpenSim.Region.PhysicsModule.ubOde
 
                     minimumGroundFlightOffset = physicsconfig.GetFloat("minimum_ground_flight_offset", minimumGroundFlightOffset);
                     maximumMassObject = physicsconfig.GetFloat("maximum_mass_object", maximumMassObject);
+                    MaxPhysicsMeshTriangles = Math.Max(0, physicsconfig.GetInt("max_physics_mesh_triangles", 0));
+                    MaxPhysicsMeshVertices = Math.Max(0, physicsconfig.GetInt("max_physics_mesh_vertices", 0));
 
                     avDensity *= 3f / 80f;  // scale other engines density option to this
                 }

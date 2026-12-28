@@ -1640,8 +1640,9 @@ namespace OpenSim.Region.PhysicsModule.ubOde
                 m_log.Warn("Setting bad Geom");
         }
 
-        private bool GetMeshGeom()
+        private bool GetMeshGeom(out bool useSimpleCollider)
         {
+            useSimpleCollider = false;
             IMesh mesh = m_mesh;
             if (mesh is null)
                 return false;
@@ -1664,6 +1665,26 @@ namespace OpenSim.Region.PhysicsModule.ubOde
                 m_parentScene.mesher.ReleaseMesh(mesh);
                 m_meshState = MeshState.MeshFailed;
                 m_mesh = null;
+                return false;
+            }
+
+            // Apply the limits before handing mesh data to native ODE preprocessing.
+            int maxTriangles = m_parentScene.MaxPhysicsMeshTriangles;
+            int maxVertices = m_parentScene.MaxPhysicsMeshVertices;
+            if ((maxTriangles > 0 && indexCount > 3L * maxTriangles) ||
+                (maxVertices > 0 && vertexCount > maxVertices))
+            {
+                m_log.WarnFormat("[PHYSICS]: oversized collision mesh on {0}, mesh {1} at {2} in {3}: {4} vertices, {5} indices ({6} triangles); using simple collider",
+                    Name, m_pbs.SculptEntry ? m_pbs.SculptTexture.ToString() : "primMesh",
+                    m_position.ToString(), m_parentScene.PhysicsSceneName,
+                    vertexCount, indexCount, indexCount / 3);
+
+                m_OBBOffset = Vector3.Zero;
+                m_OBB = m_size * 0.5f;
+                m_parentScene.mesher.ReleaseMesh(mesh);
+                m_mesh = null;
+                m_meshState = MeshState.noNeed;
+                useSimpleCollider = true;
                 return false;
             }
 
@@ -1732,9 +1753,9 @@ namespace OpenSim.Region.PhysicsModule.ubOde
 
             else if(!OverrideToBox && m_mesh != null)
             {
-                if (GetMeshGeom())
+                if (GetMeshGeom(out bool useSimpleCollider))
                     hasMesh = true;
-                else
+                else if (!useSimpleCollider)
                     m_NoColide = true;
             }
 
