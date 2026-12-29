@@ -246,6 +246,12 @@ public sealed class FionasBitsModule : ISharedRegionModule, IMoneyModule
     // Never debit in the ordinary validation event: validator order varies.
     private void ValidateLandBuy(object sender, EventManager.LandBuyArgs e)
     {
+        Log.Info(
+            $"[FIONA'S BITS] Land buy request: " +
+            $"buyer={e.agentId}, parcel={e.parcelLocalID}, " +
+            $"price={e.parcelPrice}, area={e.parcelArea}, " +
+            $"final={e.final}, groupOwned={e.groupOwned}, " +
+            $"removeContribution={e.removeContribution}");
         if (sender is not Scene scene ||
             !ReferenceEquals(scene.RequestModuleInterface<IMoneyModule>(), this) ||
             !_scenes.ContainsKey(scene.RegionInfo.RegionID) ||
@@ -263,7 +269,7 @@ public sealed class FionasBitsModule : ISharedRegionModule, IMoneyModule
                 return;
             }
 
-            if (!e.final || e.groupOwned || e.removeContribution)
+            if (!e.final || e.groupOwned)
             {
                 client.SendAlertMessage("Fiona’s Bits supports finalized individual parcel purchases only.");
                 return;
@@ -307,7 +313,7 @@ public sealed class FionasBitsModule : ISharedRegionModule, IMoneyModule
 
     private static bool MatchesLandSale(LandData data, EventManager.LandBuyArgs e,
         UUID seller, UUID parcel, int amount) =>
-        !data.IsGroupOwned && !e.groupOwned && e.final && !e.removeContribution &&
+        !data.IsGroupOwned && !e.groupOwned && e.final &&
         seller != UUID.Zero && seller != e.agentId && parcel != UUID.Zero &&
         data.OwnerID == seller && data.GlobalID == parcel &&
         data.SalePrice == amount && amount >= 0 && e.parcelPrice == amount &&
