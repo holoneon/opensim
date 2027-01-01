@@ -312,6 +312,12 @@ namespace OpenSim.Region.CoreModules.ServiceConnectorsOut.Asset
             return m_AssetService.AssetsExist(ids);
         }
 
+        // Permanent local IAR payloads must not populate the simulator's asset cache.
+        internal string StoreImported(AssetBase asset)
+        {
+            return m_AssetService.Store(asset);
+        }
+
         public string Store(AssetBase asset)
         {
             if (m_Cache != null)

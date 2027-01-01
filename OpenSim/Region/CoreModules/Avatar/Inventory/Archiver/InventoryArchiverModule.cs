@@ -102,7 +102,7 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
         #region ISharedRegionModule
 
         private const string AdminUsage =
-            "load iar-admin [-m|--merge] <avatar-uuid> <inventory-path> /iars/<file>.iar";
+            "load iar-admin [--assets-only|-m|--merge] <avatar-uuid> <inventory-path> /iars/<file>.iar";
 
         private void HandleAdminImport(string module, string[] args)
         {
@@ -113,7 +113,8 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
             }
 
             bool merge = args.Length > 2 && (args[2] == "-m" || args[2] == "--merge");
-            int pos = merge ? 3 : 2;
+            bool assetsOnly = args.Length > 2 && args[2] == "--assets-only";
+            int pos = merge || assetsOnly ? 3 : 2;
             if (args.Length != pos + 3 || !UUID.TryParse(args[pos], out UUID target)
                 || target == UUID.Zero || string.IsNullOrWhiteSpace(args[pos + 1]))
             {
@@ -144,41 +145,23 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
                     return;
                 }
 
-                m_log.InfoFormat("[IAR ADMIN] {0} local import {1} -> {2} {3} ({4}) folder={5} merge={6}",
-                    id, file, user.FirstName, user.LastName, target, folder, merge);
+                m_log.InfoFormat("[IAR ADMIN] {0} local import {1} -> {2} {3} ({4}) folder={5} merge={6} assetsOnly={7}",
+                    id, file, user.FirstName, user.LastName, target, folder, merge, assetsOnly);
 
-                using var input = File.OpenRead(file);
+                // Avoid overlapping jobs on the same local archive.
+                using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None);
+                string digest = null;
+                if (!assetsOnly)
+                {
+                    m_log.Info("[IAR ADMIN] Fingerprinting compressed archive before inventory writes");
+                    digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(input));
+                    input.Position = 0;
+                }
                 using var gzip = new System.IO.Compression.GZipStream(input, System.IO.Compression.CompressionMode.Decompress);
                 var request = new InventoryArchiveReadRequest(id, this, scene.InventoryService,
                     scene.AssetService, scene.UserAccountService, user, folder, gzip, merge);
 
-                // Execute can return partially loaded nodes on failure. Use its completion event.
-                bool success = false;
-                void Completed(UUID job, bool ok, UserAccount account, string path, Stream stream,
-                    Exception error, int count)
-                {
-                    if (job != id)
-                        return;
-                    success = ok && error == null;
-                    if (success)
-                        m_log.InfoFormat("[IAR ADMIN] {0} loaded {1} items for {2}", id, count, target);
-                    else
-                        m_log.ErrorFormat("[IAR ADMIN] {0} failed for {1}: {2}", id, target, error);
-                }
-
-                OnInventoryArchiveLoaded += Completed;
-                try
-                {
-                    var nodes = request.Execute();
-                    if (success)
-                        UpdateClientWithLoadedNodes(user, nodes);
-                    else
-                        m_log.WarnFormat("[IAR ADMIN] {0} check for partial imports before retrying", id);
-                }
-                finally
-                {
-                    OnInventoryArchiveLoaded -= Completed;
-                }
+                request.ExecuteAdmin(input, digest, assetsOnly);
             }
             catch (Exception ex)
             {

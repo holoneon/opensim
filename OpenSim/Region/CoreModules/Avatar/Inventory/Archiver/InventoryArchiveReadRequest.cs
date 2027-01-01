@@ -40,6 +40,7 @@ using OpenSim.Framework;
 using OpenSim.Framework.Serialization;
 using OpenSim.Framework.Serialization.External;
 using OpenSim.Region.CoreModules.World.Archiver;
+using OpenSim.Region.CoreModules.ServiceConnectorsOut.Asset;
 using OpenSim.Region.Framework.Scenes;
 using OpenSim.Region.Framework.Scenes.Serialization;
 using OpenSim.Region.Framework.Interfaces;
@@ -172,6 +173,242 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
             // subsequent IAR versions only
             ControlFileLoaded = true;
         }
+
+        // This path is used only by the interactive administrative command.
+        // Inventory rows themselves are the journal. Derive the same key even
+        // after a crash between AddItem/AddFolder and the next archive entry.
+        private string m_adminKey;
+        private long m_adminEntry;
+        private bool m_assetsOnly;
+        private int m_reusedItems;
+        private int m_existingAssets;
+        private const string SpoolMount = "/opt/fsassets/spool";
+        private const long MiB = 1024L * 1024;
+        private long m_nextCheck;
+
+        private UUID AdminId(string key)
+        {
+            if (m_adminKey == null)
+                return UUID.Random();
+            byte[] bytes = System.Security.Cryptography.SHA256.HashData(
+                Encoding.UTF8.GetBytes(m_adminKey + "/" + key));
+            return new UUID(bytes, 0);
+        }
+
+        private bool SaveImportedItem(InventoryItemBase item)
+        {
+            if (m_adminKey == null)
+                return m_InventoryService.AddItem(item);
+
+            InventoryItemBase existing = m_InventoryService.GetItem(m_userInfo.PrincipalID, item.ID);
+            if (existing != null)
+            {
+                if (existing.ID != item.ID || existing.Owner != item.Owner || existing.Folder != item.Folder
+                    || existing.AssetID != item.AssetID || existing.AssetType != item.AssetType)
+                    throw new IOException($"Conflicting inventory item {item.ID}");
+                m_reusedItems++;
+                return true;
+            }
+            if (!m_InventoryService.AddItem(item))
+                throw new IOException($"Cannot add inventory item {item.ID}");
+            return true;
+        }
+
+        private static long AvailableMiB()
+        {
+            foreach (string line in File.ReadLines("/proc/meminfo"))
+                if (line.StartsWith("MemAvailable:", StringComparison.Ordinal))
+                    return long.Parse(line.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]) / 1024;
+            throw new IOException("Cannot read MemAvailable");
+        }
+
+        protected virtual (long Total, long Free, long MemoryMiB) ReadAdminPressure()
+        {
+            DriveInfo spool = Array.Find(DriveInfo.GetDrives(), d => d.Name.TrimEnd('/') == SpoolMount);
+            if (spool == null)
+                throw new IOException($"Missing local ROBUST spool mount {SpoolMount}");
+
+            return (spool.TotalSize, spool.AvailableFreeSpace, AvailableMiB());
+        }
+
+        private void CheckPressure(bool force = false)
+        {
+            if (!force && Environment.TickCount64 < m_nextCheck)
+                return;
+            bool paused = false;
+            long start = Environment.TickCount64;
+            do
+            {
+                var (total, free, memory) = ReadAdminPressure();
+                if (total <= 0 || free < 0)
+                    throw new IOException("Invalid spool capacity");
+                double used = 100.0 * (total - free) / total;
+                if (memory < 4096)
+                    throw new IOException("Under 4 GiB MemAvailable. Stop and resume after memory recovers.");
+                if (paused ? used <= 50 && memory >= 12288 : used < 75 && memory >= 8192)
+                {
+                    if (paused)
+                        m_log.Info("[IAR ADMIN] Resuming after pressure eased");
+                    m_nextCheck = Environment.TickCount64 + 500;
+                    return;
+                }
+                if (!paused)
+                    m_log.WarnFormat("[IAR ADMIN] Paused at {0:F1}% spool, {1} MiB available; waiting for <=50% and >=12 GiB", used, memory);
+                paused = true;
+                if (Environment.TickCount64 - start > 3600000)
+                    throw new IOException("Pressure persisted for one hour; retry when stable");
+                Thread.Sleep(5000);
+            } while (true);
+        }
+
+        private readonly List<(string Path, string Id, byte[] Data)> m_batch = new();
+        private long m_batchBytes;
+
+        // A successful Store can mean only queued on tmpfs. FSAssetService
+        // publishes the database row after upload. Bound outstanding writes
+        // even if unrelated traffic is filling the spool.
+        private void FlushAssets()
+        {
+            if (m_batch.Count == 0)
+                return;
+            CheckPressure(true);
+            string[] ids = m_batch.ConvertAll(a => a.Id).ToArray();
+            bool[] exists = m_AssetService.AssetsExist(ids);
+            if (exists == null || exists.Length != ids.Length)
+                throw new IOException("Invalid AssetsExist response");
+            var pending = new List<string>();
+            for (int i = 0; i < ids.Length; ++i)
+            {
+                if (exists[i])
+                {
+                    m_existingAssets++;
+                    continue;
+                }
+                CheckPressure();
+                var entry = m_batch[i];
+                if (!LoadAsset(entry.Path, entry.Data))
+                    throw new InvalidDataException($"Cannot load {entry.Path}");
+                pending.Add(entry.Id);
+            }
+            m_batch.Clear();
+            m_batchBytes = 0;
+            long start = Environment.TickCount64;
+            while (pending.Count > 0)
+            {
+                Thread.Sleep(2000);
+                bool[] confirmed = m_AssetService.AssetsExist(pending.ToArray());
+                if (confirmed == null || confirmed.Length != pending.Count)
+                    throw new IOException("Invalid upload confirmation response");
+                for (int i = confirmed.Length - 1; i >= 0; --i)
+                    if (confirmed[i])
+                        pending.RemoveAt(i);
+                if (pending.Count > 0 && Environment.TickCount64 - start > 1200000)
+                    throw new IOException($"{pending.Count} unconfirmed assets including {pending[0]}; check ROBUST and retry");
+            }
+            m_successfulAssetRestores += ids.Length;
+        }
+
+        // Retain OpenSim's GNU long-name handling for old IAR writers.
+        private sealed class AdminTarReader : TarArchiveReader
+        {
+            internal AdminTarReader(Stream stream) : base(stream) { }
+            internal TarHeader Next() => ReadHeader();
+            internal byte[] Payload(TarHeader header)
+            {
+                if (header.FileSize < 0 || header.FileSize > 128 * MiB)
+                    throw new InvalidDataException($"Invalid or oversized entry {header.FilePath}");
+                byte[] data = ReadData(header.FileSize);
+                if (data.Length != header.FileSize)
+                    throw new EndOfStreamException(header.FilePath);
+                return data;
+            }
+        }
+
+        internal void ExecuteAdmin(FileStream input, string digest, bool assetsOnly)
+        {
+            CheckPressure(true);
+            m_assetsOnly = assetsOnly;
+            var roots = InventoryArchiveUtils.FindFoldersByPath(m_InventoryService, m_userInfo.PrincipalID, m_invPath);
+            if (roots.Count != 1)
+                throw new IOException("Destination must resolve to exactly one folder");
+            m_rootDestinationFolder = roots[0];
+            m_adminKey = $"iar-v1/{digest}/{m_userInfo.PrincipalID}/{m_rootDestinationFolder.ID}/{m_merge}";
+            long nextLog = 0;
+            var tar = new AdminTarReader(m_loadStream);
+            TarHeader entry;
+            while ((entry = tar.Next()) != null)
+            {
+                CheckPressure();
+                m_adminEntry++;
+                if (Environment.TickCount64 >= nextLog)
+                {
+                    m_log.InfoFormat("[IAR ADMIN] {0} read {1:F2}%, items={2} reused={3}, confirmed assets={4} existing={5}, managed MiB={6}",
+                        m_id, 100.0 * input.Position / input.Length, m_successfulItemRestores,
+                        m_reusedItems, m_successfulAssetRestores, m_existingAssets, GC.GetTotalMemory(false) / MiB);
+                    nextLog = Environment.TickCount64 + 30000;
+                }
+                string path = entry.FilePath.TrimEnd('\0');
+                bool dir = entry.EntryType == TarArchiveReader.TarEntryType.TYPE_DIRECTORY;
+                if (!dir && entry.EntryType != TarArchiveReader.TarEntryType.TYPE_NORMAL_FILE)
+                    throw new InvalidDataException($"Unsupported TAR entry {path}");
+                byte[] data = tar.Payload(entry);
+                if (path == ArchiveConstants.CONTROL_FILE_PATH)
+                    LoadControlFile(data);
+                else if (path.StartsWith(ArchiveConstants.INVENTORY_PATH, StringComparison.Ordinal))
+                {
+                    if (!ControlFileLoaded || m_assetsLoaded)
+                        throw new InvalidDataException("Inventory out of order");
+                    if (assetsOnly)
+                    {
+                        if (!dir)
+                            LoadItem(data, m_rootDestinationFolder);
+                    }
+                    else
+                        LoadInventoryFile(path, entry.EntryType, data);
+                    m_inventoryNodesLoaded = true;
+                }
+                else if (!dir && path.StartsWith(ArchiveConstants.ASSETS_PATH, StringComparison.Ordinal))
+                {
+                    if (!ControlFileLoaded || !m_inventoryNodesLoaded)
+                        throw new InvalidDataException("Assets out of order");
+                    if (!m_assetsLoaded)
+                    {
+                        FinishAdminInventory();
+                        m_assetsLoaded = true;
+                    }
+                    string name = path[ArchiveConstants.ASSETS_PATH.Length..];
+                    int sep = name.LastIndexOf(ArchiveConstants.ASSET_EXTENSION_SEPARATOR);
+                    if (sep < 32 || !UUID.TryParse(name[..sep], out UUID id) || id == UUID.Zero)
+                        throw new InvalidDataException($"Invalid asset path {path}");
+                    m_batch.Add((path, id.ToString(), data));
+                    m_batchBytes += data.Length;
+                    if (m_batch.Count >= 256 || m_batchBytes >= 32 * MiB)
+                        FlushAssets();
+                }
+            }
+            if (!ControlFileLoaded || !m_inventoryNodesLoaded || (assetsOnly && !m_assetsLoaded))
+                throw new InvalidDataException("Required archive sections missing");
+            if (!m_assetsLoaded)
+                FinishAdminInventory();
+            FlushAssets();
+            // Consume the gzip trailer as well as the TAR end markers.
+            m_loadStream.CopyTo(Stream.Null);
+            m_log.InfoFormat("[IAR ADMIN] {0} complete. Items={1} reused={2}, confirmed assets={3} existing={4}, assets-only={5}",
+                m_id, m_successfulItemRestores, m_reusedItems, m_successfulAssetRestores, m_existingAssets, assetsOnly);
+        }
+
+        private void FinishAdminInventory()
+        {
+            if (!m_assetsOnly)
+                LoadInventoryLinks();
+            // Offline admin imports need no viewer notification graph.
+            m_invLinks = new();
+            m_invLinksFolders = new();
+            m_itemIDs = new();
+            m_loadedNodes = new();
+            m_resolvedFolders = new();
+        }
+
 
         /// <summary>
         /// Execute the request
@@ -410,13 +647,28 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
                 string newFolderName = rawDirsToCreate[i].Remove(identicalNameIdentifierIndex);
 
                 newFolderName = InventoryArchiveUtils.UnescapeArchivePath(newFolderName);
-                UUID newFolderId = UUID.Random();
+                UUID newFolderId = AdminId("folder/" + iarPathExisting + rawDirsToCreate[i]);
                 short foldertype = destFolder is not null && destFolder.Type == (short)FolderType.MyOutfits ? (short)FolderType.Outfit : (short)FolderType.None;
 
                 destFolder = new InventoryFolderBase(
                         newFolderId, newFolderName, m_userInfo.PrincipalID,
                         foldertype, destFolder.ID, 1);
-                m_InventoryService.AddFolder(destFolder);
+                if (m_adminKey == null)
+                    m_InventoryService.AddFolder(destFolder);
+                else
+                {
+                    InventoryFolderBase existing = m_InventoryService.GetFolder(m_userInfo.PrincipalID, newFolderId);
+                    if (existing == null)
+                    {
+                        if (!m_InventoryService.AddFolder(destFolder))
+                            throw new IOException($"Cannot add folder {newFolderId}");
+                    }
+                    else if (existing.ID != newFolderId || existing.Owner != m_userInfo.PrincipalID
+                        || existing.ParentID != destFolder.ParentID || existing.Name != newFolderName)
+                        throw new IOException($"Conflicting folder {newFolderId}");
+                    else
+                        destFolder = existing;
+                }
 
                 // Record that we have now created this folder
                 iarPathExisting += rawDirsToCreate[i] + "/";
@@ -441,8 +693,8 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
 
             UUID oldID = item.ID;
             // Don't use the item ID that's in the file
-            item.ID = UUID.Random();
-            m_itemIDs[oldID] = item.ID;
+            item.ID = AdminId($"item/{m_adminEntry}/{oldID}");
+            if (!m_assetsOnly) m_itemIDs[oldID] = item.ID;
 
             UUID ospResolvedId = OspResolver.ResolveOspa(item.CreatorId, m_UserAccountService);
             if (ospResolvedId.IsNotZero()) // The user exists in this grid
@@ -471,6 +723,12 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
             // FIXME: This relies on the items coming before the assets in the TAR file.  Need to create stronger
             // checks for this, and maybe even an external tool for creating OARs which enforces this, rather than
             // relying on native tar tools.
+            if (m_assetsOnly)
+            {
+                if (item.AssetType != (int)AssetType.Link)
+                    m_creatorIdForAssetId[item.AssetID] = item.CreatorIdAsUuid;
+                return null;
+            }
             if(item.AssetType == (int)AssetType.Link)
             {
                 m_invLinks.Add(item);
@@ -481,7 +739,7 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
             else
             {
                 m_creatorIdForAssetId[item.AssetID] = item.CreatorIdAsUuid;
-                if (!m_InventoryService.AddItem(item))
+                if (!SaveImportedItem(item))
                     m_log.WarnFormat("[INVENTORY ARCHIVER]: Unable to save item {0} in folder {1}", item.Name, item.Folder);
             }
 
@@ -564,7 +822,14 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
                 Data = data
             };
 
-            m_AssetService.Store(asset);
+            string result = m_adminKey == null ? m_AssetService.Store(asset) : m_AssetService switch
+            {
+                RegionAssetConnector region => region.StoreImported(asset),
+                LocalAssetServicesConnector local => local.StoreImported(asset),
+                _ => m_AssetService.Store(asset)
+            };
+            if (m_adminKey != null && (!UUID.TryParse(result ?? "", out UUID saved) || saved != assetId))
+                throw new IOException($"Asset service refused {assetId}");
 
             return true;
         }
@@ -650,7 +915,7 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
                 if(m_itemIDs.ContainsKey(target))
                 {
                     it.AssetID = m_itemIDs[target];
-                    if(!m_InventoryService.AddItem(it))
+                    if(!SaveImportedItem(it))
                         m_log.WarnFormat("[INVENTORY ARCHIVER]: Unable to save item {0} in folder {1}",it.Name,it.Folder);
                     else
                     {
