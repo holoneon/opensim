@@ -101,6 +101,91 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
 
         #region ISharedRegionModule
 
+        private const string AdminUsage =
+            "load iar-admin [-m|--merge] <avatar-uuid> <inventory-path> /iars/<file>.iar";
+
+        private void HandleAdminImport(string module, string[] args)
+        {
+            if (!LocalConsole.IsInteractiveCommand(args))
+            {
+                m_log.Warn("[IAR ADMIN] Denied non-interactive import");
+                return;
+            }
+
+            bool merge = args.Length > 2 && (args[2] == "-m" || args[2] == "--merge");
+            int pos = merge ? 3 : 2;
+            if (args.Length != pos + 3 || !UUID.TryParse(args[pos], out UUID target)
+                || target == UUID.Zero || string.IsNullOrWhiteSpace(args[pos + 1]))
+            {
+                m_log.Error(AdminUsage);
+                return;
+            }
+
+            string folder = args[pos + 1];
+            string file = args[pos + 2];
+            UUID id = UUID.Random();
+            try
+            {
+                // /iars must be operator-controlled. Allow only direct children.
+                if (file != "/iars/" + Path.GetFileName(file)
+                    || !file.EndsWith(".iar", StringComparison.OrdinalIgnoreCase)
+                    || !File.Exists(file) || new DirectoryInfo("/iars").LinkTarget != null
+                    || new FileInfo(file).LinkTarget != null)
+                {
+                    m_log.Error("[IAR ADMIN] Expected a local, non-symlink IAR directly in /iars");
+                    return;
+                }
+
+                Scene scene = m_aScene;
+                UserAccount user = scene.UserAccountService.GetUserAccount(scene.RegionInfo.ScopeID, target);
+                if (user == null || user.PrincipalID != target)
+                {
+                    m_log.ErrorFormat("[IAR ADMIN] Unknown account {0}", target);
+                    return;
+                }
+
+                m_log.InfoFormat("[IAR ADMIN] {0} local import {1} -> {2} {3} ({4}) folder={5} merge={6}",
+                    id, file, user.FirstName, user.LastName, target, folder, merge);
+
+                using var input = File.OpenRead(file);
+                using var gzip = new System.IO.Compression.GZipStream(input, System.IO.Compression.CompressionMode.Decompress);
+                var request = new InventoryArchiveReadRequest(id, this, scene.InventoryService,
+                    scene.AssetService, scene.UserAccountService, user, folder, gzip, merge);
+
+                // Execute can return partially loaded nodes on failure. Use its completion event.
+                bool success = false;
+                void Completed(UUID job, bool ok, UserAccount account, string path, Stream stream,
+                    Exception error, int count)
+                {
+                    if (job != id)
+                        return;
+                    success = ok && error == null;
+                    if (success)
+                        m_log.InfoFormat("[IAR ADMIN] {0} loaded {1} items for {2}", id, count, target);
+                    else
+                        m_log.ErrorFormat("[IAR ADMIN] {0} failed for {1}: {2}", id, target, error);
+                }
+
+                OnInventoryArchiveLoaded += Completed;
+                try
+                {
+                    var nodes = request.Execute();
+                    if (success)
+                        UpdateClientWithLoadedNodes(user, nodes);
+                    else
+                        m_log.WarnFormat("[IAR ADMIN] {0} check for partial imports before retrying", id);
+                }
+                finally
+                {
+                    OnInventoryArchiveLoaded -= Completed;
+                }
+            }
+            catch (Exception ex)
+            {
+                m_log.ErrorFormat("[IAR ADMIN] {0} error for {1}, check inventory before retrying: {2}", id, target, ex);
+            }
+        }
+
         public void Initialise(IConfigSource source)
         {
         }
@@ -125,6 +210,11 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
                     + "<IAR path> is the filesystem path or URI from which to load the IAR."
                     + string.Format("  If this is not given then the filename {0} in the current directory is used", DEFAULT_INV_BACKUP_FILENAME),
                     HandleLoadInvConsoleCommand);
+
+                scene.AddCommand(
+                    "Archiving", this, "load iar-admin", AdminUsage,
+                    "Interactive local console only. Import a staged IAR into an existing inventory folder.",
+                    HandleAdminImport);
 
                 scene.AddCommand(
                     "Archiving", this, "save iar",

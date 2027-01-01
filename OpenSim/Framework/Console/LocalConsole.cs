@@ -43,6 +43,16 @@ namespace OpenSim.Framework.Console
     /// </summary>
     public class LocalConsole : CommandConsole
     {
+        // Resolve passes the original array to the handler synchronously.
+        // A nested RunCommand, script or remote request uses a different array.
+        [System.ThreadStatic]
+        private static string[] s_interactiveCommand;
+
+        public static bool IsInteractiveCommand(string[] args)
+        {
+            return args != null && ReferenceEquals(args, s_interactiveCommand);
+        }
+
         private static readonly ILog m_log = LogManager.GetLogger(MethodBase.GetCurrentMethod().DeclaringType);
         private string m_historyPath;
         private bool m_historyEnable;
@@ -605,7 +615,17 @@ namespace OpenSim.Framework.Console
 
                         if (isCommand)
                         {
-                            string[] cmd = Commands.Resolve(Parser.Parse(commandLine));
+                            string[] cmd;
+                            string[] previous = s_interactiveCommand;
+                            try
+                            {
+                                s_interactiveCommand = Parser.Parse(commandLine);
+                                cmd = Commands.Resolve(s_interactiveCommand);
+                            }
+                            finally
+                            {
+                                s_interactiveCommand = previous;
+                            }
 
                             if (cmd.Length != 0)
                             {
