@@ -149,6 +149,7 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
                     id, file, user.FirstName, user.LastName, target, folder, merge, assetsOnly);
 
                 // Avoid overlapping jobs on the same local archive.
+                using var upgradeWork = UpgradeGuard.BeginImport();
                 using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None);
                 string digest = null;
                 if (!assetsOnly)

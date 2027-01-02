@@ -1350,6 +1350,9 @@ namespace OpenSim.Region.Framework.Scenes
         // other uses need fix
         private bool MakeRootAgent(Vector3 pos, bool isFlying, ref Vector3 lookat)
         {
+            using var arrival = IsNPC ? null : UpgradeGuard.TryArrival();
+            if (!IsNPC && arrival == null)
+                return false;
             //int ts = Util.EnvironmentTickCount();
 
             lock (m_completeMovementLock)

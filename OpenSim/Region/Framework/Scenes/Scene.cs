@@ -3985,7 +3985,14 @@ namespace OpenSim.Region.Framework.Scenes
 
             //m_log.DebugFormat("NewUserConnection stack {0}", Environment.StackTrace);
 
-            if (!LoginsEnabled)
+            using var admission = acd.child ? null : UpgradeGuard.TryArrival();
+            if (UpgradeGuard.Draining || (!acd.child && admission == null))
+            {
+                reason = "Region restarting for maintenance. Please retry shortly.";
+                return false;
+            }
+
+            if (!LoginsEnabled || UpgradeGuard.Draining)
             {
                 reason = "Logins to this region are disabled";
                 return false;
@@ -4590,7 +4597,7 @@ Label_GroupsDone:
             m_log.DebugFormat(
                 "[SCENE]: Incoming child agent update for {0} in {1}", cAgentData.AgentID, RegionInfo.RegionName);
 
-            if (!LoginsEnabled)
+            if (!LoginsEnabled || UpgradeGuard.Draining)
             {
 //                reason = "Logins Disabled";
                 m_log.DebugFormat(

@@ -40,6 +40,67 @@ using GridRegion = OpenSim.Services.Interfaces.GridRegion;
 
 namespace OpenSim.Region.Framework.Scenes
 {
+    // Shared by all regions in one simulator. Only the host worker writes the
+    // short-lived drain file. No administrative HTTP methods are exposed.
+    public static class UpgradeGuard
+    {
+        private static readonly object sync = new();
+        private static readonly string lease = "/run/holoneon-upgrade/" + Environment.ProcessId + ".drain";
+        private static int imports, arrivals;
+        private static long activity;
+        private static long until;
+
+        // Only the status poll arms the gate. An abandoned gate expires locally.
+        public static (bool Draining, int Imports, int Arrivals, long Activity) Snapshot()
+        {
+            lock (sync)
+            {
+                long expiry = 0;
+                try
+                {
+                    long.TryParse(System.IO.File.ReadAllText(lease), out expiry);
+                }
+                catch (System.IO.FileNotFoundException) { }
+                catch (System.IO.DirectoryNotFoundException) { }
+
+                long seconds = expiry - DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                until = seconds > 0 && seconds <= 120 ? Environment.TickCount64 + seconds * 1000 : 0;
+                return (until > 0, imports, arrivals, activity);
+            }
+        }
+
+        public static bool Draining => Environment.TickCount64 < Interlocked.Read(ref until);
+
+        private sealed class Work : IDisposable
+        {
+            private readonly bool import;
+            public Work(bool isImport) { import = isImport; }
+            public void Dispose()
+            {
+                lock (sync)
+                {
+                    if (import) imports--; else arrivals--;
+                    activity++;
+                }
+            }
+        }
+
+        private static IDisposable Start(bool import)
+        {
+            lock (sync)
+            {
+                if (Draining) return null;
+                if (import) imports++; else arrivals++;
+                activity++;
+                return new Work(import);
+            }
+        }
+
+        public static IDisposable TryArrival() => Start(false);
+        public static IDisposable BeginImport() => Start(true) ??
+            throw new InvalidOperationException("Simulator draining for upgrade. Retry after restart.");
+    }
+
     public abstract class SceneBase : IScene
     {
         private static readonly ILog m_log = LogManager.GetLogger(MethodBase.GetCurrentMethod().DeclaringType);

@@ -425,6 +425,7 @@ namespace OpenSim.Region.CoreModules.Avatar.Inventory.Archiver
         {
             try
             {
+                using var upgradeWork = UpgradeGuard.BeginImport();
                 Exception reportedException = null;
 
                 string filePath = "ERROR";

@@ -14,4 +14,7 @@
       <FileWrites Include="$(_StampFile)" />
     </ItemGroup>
   </Target>
+  <Target Name="ExportHoloneonStamp" AfterTargets="Build" Condition="'$(_BuildUtc)' != ''">
+    <WriteLinesToFile File="$(TargetDir)OpenSim.build-utc" Lines="$(_BuildUtc)" Overwrite="true" />
+  </Target>
 </Project>

@@ -420,6 +420,7 @@ namespace OpenSim.Region.CoreModules.World.Archiver
             int assetsFilesCount = 0;
             try
             {
+                using var upgradeWork = UpgradeGuard.BeginImport();
                 FindAndLoadControlFile(out archive, out dearchivedScenes);
 
                 while ((data = archive.ReadEntry(out fullPath, out TarArchiveReader.TarEntryType entryType)) is not null)

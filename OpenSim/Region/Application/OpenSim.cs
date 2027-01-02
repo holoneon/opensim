@@ -61,12 +61,14 @@ namespace OpenSim
         private sealed class BuildVersionHandler : SimpleStreamHandler
         {
             private readonly byte[] payload;
+            private readonly OpenSim simulator;
             private readonly IPAddress monitor;
 
-            public BuildVersionHandler(string version) : base("/get_version", "BuildVersion")
+            public BuildVersionHandler(OpenSim owner, string version) : base("/get_version", "BuildVersion")
             {
                 // Take a startup snapshot from the loaded module, never from a path
                 // that may have been replaced during a rolling deployment.
+                simulator = owner;
                 Assembly assembly = typeof(OpenSim).Assembly;
                 string stamp = assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
                     .FirstOrDefault(a => a.Key == "HoloneonBuildUtc")?.Value;
@@ -114,7 +116,41 @@ namespace OpenSim
                     return;
                 }
                 response.ContentType = "application/json";
-                response.RawBuffer = payload;
+                try
+                {
+                    var gate = UpgradeGuard.Snapshot();
+                    var regions = simulator.SceneManager.GetScenes().Select(scene =>
+                    {
+                        int avatars = 0, children = 0, npcs = 0;
+                        foreach (var presence in scene.GetScenePresences())
+                        {
+                            if (presence.IsChildAgent) children++;
+                            else if (presence.IsNPC) npcs++;
+                            else avatars++;
+                        }
+                        return new { id = scene.RegionInfo.RegionID.ToString(), name = scene.RegionInfo.RegionName,
+                            ready = scene.LoginsEnabled && scene.GetRootAgentCount() == avatars + npcs, avatar_count = avatars, npc_count = npcs,
+                            child_agent_count = children };
+                    }).ToArray();
+                    var data = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, object>>(payload);
+                    data["regions"] = regions;
+                    data["region_count"] = regions.Length;
+                    data["avatar_count"] = regions.Sum(r => r.avatar_count);
+                    data["npc_count"] = regions.Sum(r => r.npc_count);
+                    data["child_agent_count"] = regions.Sum(r => r.child_agent_count);
+                    data["active_imports"] = gate.Imports;
+                    data["active_arrivals"] = gate.Arrivals;
+                    data["activity"] = gate.Activity;
+                    data["draining"] = gate.Draining;
+                    data["upgrade_protocol"] = 1;
+                    response.RawBuffer = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(data);
+                }
+                catch (Exception ex)
+                {
+                    OpenSim.m_log.Warn("Unable to obtain upgrade status", ex);
+                    response.StatusCode = 503;
+                    return;
+                }
                 response.StatusCode = 200;
             }
         }
@@ -240,7 +276,7 @@ namespace OpenSim
             base.StartupSpecific();
 
             MainServer.Instance.AddSimpleStreamHandler(new SimStatusHandler());
-            MainServer.Instance.AddSimpleStreamHandler(new BuildVersionHandler(m_version));
+            MainServer.Instance.AddSimpleStreamHandler(new BuildVersionHandler(this, m_version));
             MainServer.Instance.AddSimpleStreamHandler(new XSimStatusHandler(this));
             if (userStatsURI != String.Empty)
                 MainServer.Instance.AddSimpleStreamHandler(new UXSimStatusHandler(this));
