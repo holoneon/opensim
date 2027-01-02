@@ -325,10 +325,25 @@ namespace OpenSim.Region.CoreModules.ServiceConnectorsOut.Asset
 
         public AssetMetadata GetMetadata(string id)
         {
-            AssetBase asset = Get(id);
-            if (asset != null)
-                return asset.Metadata;
-            return null;
+            if (string.IsNullOrEmpty(id))
+                return null;
+
+            // Foreign URLs still require the existing import and permissions path.
+            if (IsHG(id))
+                return Get(id)?.Metadata;
+
+            // Preserve local-only assets and the cache's negative-hit convention.
+            if (m_Cache != null)
+            {
+                if (!m_Cache.Get(id, out AssetBase cached))
+                    return null;
+                if (cached != null)
+                    return cached.Metadata;
+            }
+
+            // The grid connector requests /assets/{id}/metadata. Never cache a
+            // metadata-only response (or a failed request) as a complete asset.
+            return m_localConnector.GetMetadata(id);
         }
 
         public byte[] GetData(string id)
