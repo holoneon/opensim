@@ -58,6 +58,67 @@ namespace OpenSim
     /// </summary>
     public class OpenSim : OpenSimBase
     {
+        private sealed class BuildVersionHandler : SimpleStreamHandler
+        {
+            private readonly byte[] payload;
+            private readonly IPAddress monitor;
+
+            public BuildVersionHandler(string version) : base("/get_version", "BuildVersion")
+            {
+                // Take a startup snapshot from the loaded module, never from a path
+                // that may have been replaced during a rolling deployment.
+                Assembly assembly = typeof(OpenSim).Assembly;
+                string stamp = assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+                    .FirstOrDefault(a => a.Key == "HoloneonBuildUtc")?.Value;
+                DateTimeOffset? built = stamp == null ? null : DateTimeOffset.Parse(stamp,
+                    System.Globalization.CultureInfo.InvariantCulture);
+                using Process process = Process.GetCurrentProcess();
+                var info = new
+                {
+                    version,
+                    build_utc = stamp,
+                    build_unix = built?.ToUnixTimeSeconds(),
+                    build_id = assembly.ManifestModule.ModuleVersionId,
+                    pid = process.Id,
+                    started_utc = process.StartTime.ToUniversalTime().ToString("O")
+                };
+                payload = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(info);
+                OpenSim.m_log.Info("[REGION BUILD] " + Encoding.UTF8.GetString(payload));
+
+                string address = Environment.GetEnvironmentVariable("OPENSIM_VERSION_MONITOR_IP");
+                if (!string.IsNullOrWhiteSpace(address))
+                {
+                    if (IPAddress.TryParse(address, out IPAddress ip))
+                        monitor = Normalize(ip);
+                    else
+                        OpenSim.m_log.Warn("Invalid OPENSIM_VERSION_MONITOR_IP. Only loopback can query /get_version.");
+                }
+            }
+
+            private static IPAddress Normalize(IPAddress ip) =>
+                ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
+
+            protected override void ProcessRequest(IOSHttpRequest request, IOSHttpResponse response)
+            {
+                response.AddHeader("Cache-Control", "no-store");
+                IPAddress peer = request.RemoteIPEndPoint?.Address;
+                if (peer == null || (!IPAddress.IsLoopback(Normalize(peer)) && !Normalize(peer).Equals(monitor)))
+                {
+                    response.StatusCode = 404;
+                    return;
+                }
+                if (request.HttpMethod != "GET")
+                {
+                    response.AddHeader("Allow", "GET");
+                    response.StatusCode = 405;
+                    return;
+                }
+                response.ContentType = "application/json";
+                response.RawBuffer = payload;
+                response.StatusCode = 200;
+            }
+        }
+
         private static readonly ILog m_log = LogManager.GetLogger(MethodBase.GetCurrentMethod().DeclaringType);
 
         protected string m_startupCommandsFile;
@@ -179,6 +240,7 @@ namespace OpenSim
             base.StartupSpecific();
 
             MainServer.Instance.AddSimpleStreamHandler(new SimStatusHandler());
+            MainServer.Instance.AddSimpleStreamHandler(new BuildVersionHandler(m_version));
             MainServer.Instance.AddSimpleStreamHandler(new XSimStatusHandler(this));
             if (userStatsURI != String.Empty)
                 MainServer.Instance.AddSimpleStreamHandler(new UXSimStatusHandler(this));

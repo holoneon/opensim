@@ -1,0 +1,17 @@
+<Project>
+  <!-- Prebuild regenerates OpenSim.csproj. Keep the stamp outside that file.
+       Generate only for the simulator executable, even on incremental builds. -->
+  <Target Name="StampHoloneonSimulator" BeforeTargets="CoreCompile"
+          Condition="'$(MSBuildProjectName)' == 'OpenSim' and '$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_StampFile>$(IntermediateOutputPath)HoloneonBuild.g.cs</_StampFile>
+      <_BuildUtc>$([System.DateTime]::UtcNow.ToString('O'))</_BuildUtc>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_StampFile)" Overwrite="true"
+      Lines='[assembly: System.Reflection.AssemblyMetadata("HoloneonBuildUtc", "$(_BuildUtc)")]' />
+    <ItemGroup>
+      <Compile Include="$(_StampFile)" />
+      <FileWrites Include="$(_StampFile)" />
+    </ItemGroup>
+  </Target>
+</Project>
